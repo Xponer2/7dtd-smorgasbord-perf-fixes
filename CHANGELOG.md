@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.4.9
+- Packwisely: the toolbelt loadout preview (~2 600 UI parts, ~0.6 ms a frame) is not updated while nothing of it is on
+  screen (no extra loadout bars, or faded out). Its own checks still run every frame, so it appears as before.
+- Memory: the GC ran about once a minute and froze the game for 110 – 160 ms each time. Allocations are counted now: in
+  the minute line, per engine step, per game update step, per UI window, and per mod method in the Ctrl+Shift+P profiler.
+- Freezes inside the engine's script steps (LateUpdate, FixedUpdate) said nothing about whose script it was. A minute
+  into the world, the mods' per-frame scripts and the game's LateUpdate / FixedUpdate scripts are timed (only those no
+  other mod patches); a call of 20 ms or more is named in the freeze line and in a summary once a minute. If they are
+  called so often that the timing would cost frame time, it is taken off again.
+- The open-windows check of the perf monitor no longer builds a new string every frame.
+
+## 1.4.8
+- Playable Guitar (host): it asked every animal, trader and vehicle near the players twice a second for a field they do
+  not have, and Harmony logged a warning each time (10 500 lines in 2 hours). The lookups are remembered per type.
+- Inventory clicks: SCore's Resharpen item button stayed subscribed to inventory changes for the whole game (a new one
+  each time a sharpenable item was selected); it is let go now. The recipe list is rebuilt once after items are moved,
+  not on every click. Inventory change listeners are timed, the slowest logged once a minute.
+
 ## 1.4.7
 - Memory: mods' `ConditionalWeakTable`s never let go of their keys on the game's Mono (Boehm GC), so every zombie, held
   item or container such a mod touched stayed in memory. Every 30 s the entries of objects that are gone from the game

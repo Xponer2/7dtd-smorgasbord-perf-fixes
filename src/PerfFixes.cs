@@ -45,6 +45,23 @@
 //      entries of objects that were removed from the world are taken out of those tables.
 //    - The game's update is timed step by step (entities, chunks, spawning, water, sounds...); a freeze line names
 //      the steps that took 15 ms or more, and once a minute the heaviest steps are logged.
+// 11. (1.4.8) From the host's log:
+//    - Playable Guitar (host side) asked every animal, trader and vehicle near the players twice a second for a field it does
+//      not have, and Harmony wrote a warning each time (10 500 lines in 2 hours). The lookups are remembered per type, quietly.
+//    - Inventory clicks: SCore's "Resharpen" item button stayed subscribed to inventory changes for the whole game (a new one
+//      each time a sharpenable item was selected, each counting the whole inventory twice per change); it is let go now.
+//      The recipe list is rebuilt once after items are moved, not on every click (at most 1 s later). Every inventory
+//      change is timed per listener, the slowest are logged once a minute. Items and their sync are not touched.
+// 12. (1.4.9) From the player's own log:
+//    - The GC ran about once a minute and each run froze the game for 110-160 ms. How often it runs depends on how much
+//      the code allocates. Allocations are counted now: in the minute line, per step of Unity's frame, per step of the
+//      game's update, per UI window, and per mod method in the Ctrl+Shift+P profiler.
+//    - Packwisely's toolbelt loadout preview (2622 UI parts, ~0.6 ms a frame) was updated every frame even while it is not
+//      on screen (no extra loadout bars, or faded out). While nothing of it is shown, its parts are not updated; the
+//      preview's own checks still run every frame, so it shows up as before.
+//    - Freezes of 130-220 ms inside the engine's script steps (LateUpdate, FixedUpdate) said nothing about whose script it was.
+//      A minute into the world the mods' per-frame scripts and the game's LateUpdate/FixedUpdate scripts are timed for good;
+//      a call of 20 ms or more is named in the freeze line and in a line once a minute.
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -61,7 +78,7 @@ using UnityEngine.LowLevel;
 public class PerfFixesMod : IModApi
 {
     public const string Tag = "[PerfFixes] ";
-    public const string Version = "1.4.7";
+    public const string Version = "1.4.9";
     public const string HarmonyId = "smorgasbord.perffixes";
     public static Harmony H;
 
@@ -69,6 +86,7 @@ public class PerfFixesMod : IModApi
     {
         Log.Out(Tag + "loaded, version " + Version);
         CraftCache.MainThreadId = Thread.CurrentThread.ManagedThreadId;
+        Alloc.Init();
         var harmony = new Harmony(HarmonyId);
         H = harmony;
         try
@@ -91,12 +109,60 @@ public class PerfFixesMod : IModApi
         Probes.Install(harmony);
         FrameParts.Install(harmony);
         OtherMods.Install(harmony);
+        InventoryFixes.Install(harmony);
         ModEvents.GameUpdate.RegisterHandler(UnloadScheduler.OnGameUpdate);
         ModEvents.GameUpdate.RegisterHandler(PerfMonitor.OnGameUpdate);
         ModEvents.GameUpdate.RegisterHandler(ModProfiler.OnGameUpdate);
         ModEvents.GameUpdate.RegisterHandler(PackwiselyThrottle.OnGameUpdate);
         ModEvents.GameUpdate.RegisterHandler(WeakTables.OnGameUpdate);
+        ModEvents.GameUpdate.RegisterHandler(SlowScripts.OnGameUpdate);
     }
+}
+
+// 12. (1.4.9) Allocation counter for the measurements. On a runtime that counts the bytes each thread allocates
+//     (GC.GetAllocatedBytesForCurrentThread) that count is used, exact and only this thread's. Otherwise the heap in use:
+//     it grows when the GC hands out new memory and drops at a collection, so only its growth is counted (a lower
+//     bound: garbage reused within already used blocks does not show). Every place that counts says which one it is.
+public static class Alloc
+{
+    static Func<long> perThread;
+    public static bool Exact { get { return perThread != null; } }
+    public static string Kind { get { return perThread != null ? "allocated" : "heap growth"; } }
+    static readonly object[] probe = new object[1];
+
+    public static void Init()
+    {
+        try
+        {
+            MethodInfo m = typeof(GC).GetMethod("GetAllocatedBytesForCurrentThread", BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null);
+            if (m != null)
+            {
+                var f = (Func<long>)Delegate.CreateDelegate(typeof(Func<long>), m);
+                long a = f();
+                probe[0] = new byte[64 * 1024];
+                long b = f();
+                if (b - a >= 60 * 1024 && b - a < (1L << 30)) perThread = f;
+            }
+        }
+        catch (Exception) { perThread = null; }
+        probe[0] = null;
+        string gc = "";
+        try
+        {
+            gc = UnityEngine.Scripting.GarbageCollector.isIncremental
+                ? "incremental, " + (UnityEngine.Scripting.GarbageCollector.incrementalTimeSliceNanoseconds / 1000000.0).ToString("0.#") + " ms a frame"
+                : "not incremental";
+        }
+        catch (Exception) { gc = "mode unknown"; }
+        Log.Out(PerfFixesMod.Tag + "memory: GC " + gc + "; allocations counted "
+            + (perThread != null ? "exactly per thread" : "as heap growth (this runtime does not count them per thread)"));
+    }
+
+    public static long Now() { return perThread != null ? perThread() : GC.GetTotalMemory(false); }
+
+    public static long Since(long before) { long d = Now() - before; return d > 0 ? d : 0; }
+
+    public static string Mb(double bytes) { return (bytes / (1024.0 * 1024.0)).ToString(bytes >= 10 * 1024 * 1024 ? "0" : "0.0"); }
 }
 
 // 6. (1.4.4) SCore "craft from containers" with LandClaimContainersOnly on (the pack's setting) takes only boxes inside
@@ -168,6 +234,7 @@ public static class PackwiselyThrottle
     {
         if (tried) return;
         tried = true;   // first game frame: every mod is loaded by now
+        if (PerfFixesMod.H != null) PackwiselyPreview.Install(PerfFixesMod.H);
         try
         {
             Type t = AccessTools.TypeByName("Packwisely.Harmony.AutoScrapCraftingQueueUpdatePatch");
@@ -201,6 +268,119 @@ public static class PackwiselyThrottle
     }
 }
 
+// 12. (1.4.9) Packwisely's toolbelt loadout preview sits in the HUD with 2622 UI parts (3 bars of item slots). The game
+//     updates every part of an open window every frame whether it is visible or not, and the preview keeps its root
+//     open, so all of them were updated every frame (~0.6 ms) also with no extra loadout bars or faded out. The preview's
+//     own Update still runs every frame (it decides when to show itself); only the update of its parts (the call to the
+//     base XUiController.Update inside it) is left out while nothing of it is shown: not visible, or its fade root hidden,
+//     for 3 frames in a row, and not in Packwisely's HUD layout editing.
+public static class PackwiselyPreview
+{
+    const int HiddenFramesBeforeSkip = 3;
+    static Func<XUiController, bool> getVisible, getFadeHidden;
+    static Func<bool> getEditing;
+    static MethodInfo ctrlUpdate, shouldSkip;
+    static int inserted;
+    static readonly Dictionary<XUiController, int> hiddenFor = new Dictionary<XUiController, int>();
+    public static long Skipped, Ran;
+
+    public static void Install(Harmony harmony)
+    {
+        try
+        {
+            Type t = AccessTools.TypeByName("Packwisely.Toolbelt.ToolbeltModulePreviewController");
+            Type place = AccessTools.TypeByName("Packwisely.Toolbelt.ToolbeltModuleHudPlacementService");
+            MethodInfo upd = t == null ? null : AccessTools.Method(t, "Update", new Type[] { typeof(float) });
+            PropertyInfo active = place == null ? null : AccessTools.Property(place, "IsActive");
+            MethodInfo activeGet = active == null ? null : active.GetGetMethod(true);
+            FieldInfo fv = t == null ? null : AccessTools.Field(t, "visible");
+            FieldInfo fh = t == null ? null : AccessTools.Field(t, "fadeRootHidden");
+            ctrlUpdate = AccessTools.Method(typeof(XUiController), "Update", new Type[] { typeof(float) });
+            shouldSkip = AccessTools.Method(typeof(PackwiselyPreview), "ShouldSkip");
+            if (upd == null || upd.DeclaringType != t || !typeof(XUiController).IsAssignableFrom(t) || activeGet == null || !activeGet.IsStatic
+                || activeGet.ReturnType != typeof(bool) || fv == null || fh == null || fv.FieldType != typeof(bool) || fh.FieldType != typeof(bool)
+                || ctrlUpdate == null)
+            {
+                Log.Out(PerfFixesMod.Tag + "Packwisely toolbelt preview not found, its fix is off");
+                return;
+            }
+            getVisible = Getter(fv);
+            getFadeHidden = Getter(fh);
+            getEditing = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), activeGet);
+            harmony.Patch(upd, transpiler: new HarmonyMethod(AccessTools.Method(typeof(PackwiselyPreview), "Transpiler")));
+            if (inserted == 1)
+                Log.Out(PerfFixesMod.Tag + "Packwisely toolbelt preview: its parts are not updated while it is not shown");
+            else
+            {
+                harmony.Unpatch(upd, HarmonyPatchType.Transpiler, PerfFixesMod.HarmonyId);
+                Log.Out(PerfFixesMod.Tag + "Packwisely toolbelt preview: its update has changed (" + inserted + " places), its fix is off");
+            }
+        }
+        catch (Exception e) { Log.Warning(PerfFixesMod.Tag + "Packwisely toolbelt preview fix not installed: " + e.Message); }
+    }
+
+    static Func<XUiController, bool> Getter(FieldInfo f)
+    {
+        var dm = new DynamicMethod("PerfFixes_get_" + f.Name, typeof(bool), new Type[] { typeof(XUiController) }, f.DeclaringType, true);
+        ILGenerator il = dm.GetILGenerator();
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Castclass, f.DeclaringType);
+        il.Emit(OpCodes.Ldfld, f);
+        il.Emit(OpCodes.Ret);
+        return (Func<XUiController, bool>)dm.CreateDelegate(typeof(Func<XUiController, bool>));
+    }
+
+    // base.Update(_dt)  ->  if (!PackwiselyPreview.ShouldSkip(this)) base.Update(_dt)
+    static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions, ILGenerator gen)
+    {
+        var codes = new List<CodeInstruction>(instructions);
+        inserted = 0;
+        for (int i = 2; i < codes.Count - 1; i++)
+        {
+            CodeInstruction ci = codes[i];
+            if (ci.opcode != OpCodes.Call || !ci.Calls(ctrlUpdate)) continue;
+            if (codes[i - 2].opcode != OpCodes.Ldarg_0 || codes[i - 1].opcode != OpCodes.Ldarg_1) continue;
+            Label after = gen.DefineLabel();
+            codes[i + 1].labels.Add(after);
+            var first = new CodeInstruction(OpCodes.Ldarg_0);
+            first.labels.AddRange(codes[i - 2].labels);
+            codes[i - 2].labels.Clear();
+            codes.InsertRange(i - 2, new CodeInstruction[] {
+                first,
+                new CodeInstruction(OpCodes.Call, shouldSkip),
+                new CodeInstruction(OpCodes.Brtrue, after) });
+            inserted++;
+            i += 3;
+        }
+        return codes;
+    }
+
+    public static bool ShouldSkip(XUiController c)
+    {
+        try
+        {
+            bool hidden = !getEditing() && (!getVisible(c) || getFadeHidden(c));
+            int n;
+            hiddenFor.TryGetValue(c, out n);
+            n = hidden ? Math.Min(n + 1, 1000) : 0;
+            hiddenFor[c] = n;
+            if (n > HiddenFramesBeforeSkip) { Skipped++; return true; }
+        }
+        catch (Exception) { }
+        Ran++;
+        return false;
+    }
+
+    public static string MinuteText()
+    {
+        long all = Skipped + Ran;
+        if (all == 0) return "";
+        string s = "Packwisely toolbelt preview hidden " + Math.Round(100.0 * Skipped / all) + "% of frames (its parts not updated then)";
+        Skipped = Ran = 0;
+        return s;
+    }
+}
+
 // 7. (1.4.5) Where the frame goes, engine side. Unity runs a fixed list of steps every frame (time and input, physics,
 //    the scripts' Update and LateUpdate, animation, rendering, waiting for the last frame to be shown...). Here a time
 //    stamp goes in before each step (about 150 a frame, a few hundredths of a millisecond in all). Once a minute the log
@@ -214,8 +394,9 @@ public static class FrameParts
     const double DropMs = 50.0;
     static string[] names;
     static long[] cur, sum;
+    static long[] curMem, sumMem;   // 1.4.9: bytes allocated in each step (see Alloc)
     static int prev = -1;
-    static long prevStamp, frameStart;
+    static long prevStamp, frameStart, prevMem;
     static int frames, drops;
     static bool installed;
     static readonly Dictionary<int, double[]> dropBy = new Dictionary<int, double[]>();   // step -> {frames, ms}
@@ -268,6 +449,8 @@ public static class FrameParts
             names = nm.ToArray();
             cur = new long[names.Length];
             sum = new long[names.Length];
+            curMem = new long[names.Length];
+            sumMem = new long[names.Length];
             root.subSystemList = phases;
             PlayerLoop.SetPlayerLoop(root);
             installed = true;
@@ -311,19 +494,30 @@ public static class FrameParts
     static void OnStamp(int k)
     {
         long now = Stopwatch.GetTimestamp();
-        if (prev >= 0) cur[prev] += now - prevStamp;
+        long mem = Alloc.Now();
+        if (prev >= 0)
+        {
+            cur[prev] += now - prevStamp;
+            long dm = mem - prevMem;
+            if (dm > 0) curMem[prev] += dm;
+        }
         prev = k;
         prevStamp = now;
-        if (k == 0) EndFrame(now);
+        prevMem = mem;
+        if (k == 0) { EndFrame(now); SlowScripts.TakeFrame(); }
     }
+
+    public static bool Installed { get { return installed; } }
 
     static void EndFrame(long now)
     {
         try
         {
-            if (frameStart == 0) { frameStart = now; Array.Clear(cur, 0, cur.Length); return; }
+            if (frameStart == 0) { frameStart = now; Array.Clear(cur, 0, cur.Length); Array.Clear(curMem, 0, curMem.Length); return; }
             double frameMs = (now - frameStart) * Probes.TickMs;
             frameStart = now;
+            for (int i = 0; i < curMem.Length; i++) sumMem[i] += curMem[i];
+            Array.Clear(curMem, 0, curMem.Length);
             int top = -1, second = -1;
             for (int i = 0; i < cur.Length; i++)
             {
@@ -407,12 +601,18 @@ public static class FrameParts
     {
         if (uiRoot == null || c.parent != uiRoot) { c.Update(dt); return; }
         long t0 = Stopwatch.GetTimestamp();
+        long m0 = Alloc.Now();
         c.Update(dt);
         long d = Stopwatch.GetTimestamp() - t0;
+        long dm = Alloc.Since(m0);
         long v;
         winBy.TryGetValue(c, out v);
         winBy[c] = v + d;
+        if (dm > 0) { winMemBy.TryGetValue(c, out v); winMemBy[c] = v + dm; }
     }
+
+    static readonly Dictionary<XUiController, long> winMemBy = new Dictionary<XUiController, long>();
+    static readonly Dictionary<string, long> uiMemBy = new Dictionary<string, long>();
 
     static int CountParts(XUiController c, int depth)
     {
@@ -429,9 +629,11 @@ public static class FrameParts
         XUiController outer = uiRoot;
         uiRoot = c;
         long t0 = Stopwatch.GetTimestamp();
+        long m0 = Alloc.Now();
         try { c.Update(dt); }
         finally { uiRoot = outer; }
         long d = Stopwatch.GetTimestamp() - t0;
+        long dm = Alloc.Since(m0);
         try
         {
             XUiWindowGroup g = c.WindowGroup;
@@ -439,6 +641,7 @@ public static class FrameParts
             long v;
             uiBy.TryGetValue(id, out v);
             uiBy[id] = v + d;
+            if (dm > 0) { uiMemBy.TryGetValue(id, out v); uiMemBy[id] = v + dm; }
         }
         catch (Exception) { }
     }
@@ -474,7 +677,10 @@ public static class FrameParts
                 Type ct = c.GetType();
                 if (ct != typeof(XUiController)) name += "/" + ct.Name;
                 if (shown > 0) sb.Append("; ");
-                sb.Append(name).Append(' ').Append(ms.ToString("0.00")).Append(" (").Append(CountParts(c, 0)).Append(" parts)");
+                sb.Append(name).Append(' ').Append(ms.ToString("0.00")).Append(" (").Append(CountParts(c, 0)).Append(" parts");
+                long wm;
+                if (winMemBy.TryGetValue(c, out wm) && wm >= 100 * 1024) sb.Append(", ").Append(Alloc.Mb(wm)).Append(" MB");
+                sb.Append(')');
                 shown++;
             }
             if (shown > 0) Log.Out(sb.ToString());
@@ -484,15 +690,48 @@ public static class FrameParts
     public static void Clear()
     {
         if (sum != null) Array.Clear(sum, 0, sum.Length);
+        if (sumMem != null) Array.Clear(sumMem, 0, sumMem.Length);
         frames = drops = 0;
         dropBy.Clear();
         uiBy.Clear();
         winBy.Clear();
+        uiMemBy.Clear();
+        winMemBy.Clear();
         if (counterSum != null) Array.Clear(counterSum, 0, counterSum.Length);
         counterFrames = 0;
         waitGpuSum = waitMainSum = 0;
         gpuSum = cpuMainSum = cpuRenderSum = 0;
         timingFrames = 0;
+    }
+
+    // 1.4.9: where this minute's allocations happened: by step of Unity's frame, and by UI window group
+    static void WriteMemory()
+    {
+        if (sumMem == null) return;
+        long total = 0;
+        for (int i = 0; i < sumMem.Length; i++) total += sumMem[i];
+        if (total <= 0) return;
+        var idx = new List<int>();
+        for (int i = 0; i < sumMem.Length; i++) if (sumMem[i] >= 512 * 1024) idx.Add(i);
+        idx.Sort((a, b) => sumMem[b].CompareTo(sumMem[a]));
+        var sb = new StringBuilder(PerfFixesMod.Tag);
+        sb.Append("memory ").Append(Alloc.Kind).Append(" this minute, MB: frame steps ").Append(Alloc.Mb(total));
+        for (int j = 0; j < idx.Count && j < 10; j++)
+            sb.Append(j == 0 ? " (" : "; ").Append(names[idx[j]]).Append(' ').Append(Alloc.Mb(sumMem[idx[j]]));
+        if (idx.Count > 0) sb.Append(')');
+        if (uiMemBy.Count > 0)
+        {
+            var ml = new List<KeyValuePair<string, long>>(uiMemBy);
+            ml.Sort((a, b) => b.Value.CompareTo(a.Value));
+            int shown = 0;
+            for (int j = 0; j < ml.Count && shown < 8; j++)
+            {
+                if (ml[j].Value < 200 * 1024) break;
+                sb.Append(shown == 0 ? " | UI window groups: " : "; ").Append(ml[j].Key).Append(' ').Append(Alloc.Mb(ml[j].Value));
+                shown++;
+            }
+        }
+        Log.Out(sb.ToString());
     }
 
     public static void WriteMinute()
@@ -536,6 +775,7 @@ public static class FrameParts
             sb.Append(" | driver: GPU ").Append((gpuSum / timingFrames).ToString("0.0")).Append(" ms, CPU main ")
               .Append((cpuMainSum / timingFrames).ToString("0.0")).Append(", render thread ").Append((cpuRenderSum / timingFrames).ToString("0.0"));
         Log.Out(sb.ToString());
+        try { WriteMemory(); } catch (Exception e) { Log.Warning(PerfFixesMod.Tag + "memory by step: " + e.Message); }
         if (uiBy.Count > 0)
         {
             var ul = new List<KeyValuePair<string, long>>(uiBy);
@@ -567,8 +807,79 @@ public static class OtherMods
         InstallBait(harmony);
         InstallBestiary(harmony);
         InstallQuietCommands(harmony);
+        InstallGuitar(harmony);
         MoveCompassCheck(harmony, false);
         ModEvents.GameUpdate.RegisterHandler(OnGameUpdate);
+    }
+
+    // --- Playable Guitar NPC check (GuitarFPV.NpcGuitar.HasGuitar), host side -------------------------------------------
+    // Every 0.5 s it asks every animal, trader, NPC and vehicle near the players whether it holds a guitar, looking up a field
+    // "lootContainer" by name on the entity's type. Most types have none; Harmony then writes a warning every time (10 500
+    // lines in 2 hours in the host's log). The field and property lookups in that check are remembered per type, quietly.
+    static int guitarReplaced;
+    static readonly Dictionary<string, FieldInfo> guitarFields = new Dictionary<string, FieldInfo>();
+    static readonly Dictionary<string, PropertyInfo> guitarProps = new Dictionary<string, PropertyInfo>();
+    const BindingFlags AllMembers = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+
+    static void InstallGuitar(Harmony harmony)
+    {
+        try
+        {
+            Type t = AccessTools.TypeByName("GuitarFPV.NpcGuitar");
+            MethodInfo m = t == null ? null : AccessTools.Method(t, "HasGuitar", new Type[] { typeof(EntityAlive) });
+            if (m == null) { Log.Out(Tag + "Playable Guitar NPC check not found, its fix is off"); return; }
+            harmony.Patch(m, transpiler: new HarmonyMethod(AccessTools.Method(typeof(OtherMods), "GuitarTranspiler")));
+            Log.Out(Tag + "Playable Guitar: NPC guitar check looks fields up once per type, no more 'lootContainer' warnings ("
+                + guitarReplaced + " lookups)");
+        }
+        catch (Exception e) { Log.Warning(Tag + "Playable Guitar fix not installed: " + e.Message); }
+    }
+
+    static IEnumerable<CodeInstruction> GuitarTranspiler(IEnumerable<CodeInstruction> instructions)
+    {
+        MethodInfo field = AccessTools.Method(typeof(AccessTools), "Field", new Type[] { typeof(Type), typeof(string) });
+        MethodInfo prop = AccessTools.Method(typeof(AccessTools), "Property", new Type[] { typeof(Type), typeof(string) });
+        MethodInfo myField = AccessTools.Method(typeof(OtherMods), "QuietField");
+        MethodInfo myProp = AccessTools.Method(typeof(OtherMods), "QuietProperty");
+        foreach (CodeInstruction ci in instructions)
+        {
+            if (field != null && ci.Calls(field)) { ci.opcode = OpCodes.Call; ci.operand = myField; guitarReplaced++; }
+            else if (prop != null && ci.Calls(prop)) { ci.opcode = OpCodes.Call; ci.operand = myProp; guitarReplaced++; }
+            yield return ci;
+        }
+    }
+
+    // the same search as AccessTools.Field / Property (the type, then its base types), remembered, without the warning
+    public static FieldInfo QuietField(Type type, string name)
+    {
+        if (type == null || name == null) return null;
+        string key = type.AssemblyQualifiedName + "|" + name;
+        lock (guitarFields)
+        {
+            FieldInfo f;
+            if (guitarFields.TryGetValue(key, out f)) return f;
+            for (Type t = type; t != null && f == null; t = t.BaseType) f = t.GetField(name, AllMembers);
+            guitarFields[key] = f;
+            return f;
+        }
+    }
+
+    public static PropertyInfo QuietProperty(Type type, string name)
+    {
+        if (type == null || name == null) return null;
+        string key = type.AssemblyQualifiedName + "|" + name;
+        lock (guitarProps)
+        {
+            PropertyInfo p;
+            if (guitarProps.TryGetValue(key, out p)) return p;
+            for (Type t = type; t != null && p == null; t = t.BaseType)
+            {
+                try { p = t.GetProperty(name, AllMembers); }
+                catch (AmbiguousMatchException) { p = null; break; }
+            }
+            guitarProps[key] = p;
+            return p;
+        }
     }
 
     public static string MinuteText()
@@ -592,6 +903,10 @@ public static class OtherMods
         bestiarySaves = bestiaryCopied = 0;
         string weak = WeakTables.MinuteText();
         if (weak.Length > 0) { if (sb.Length > 0) sb.Append("; "); sb.Append(weak); }
+        string inv = InventoryFixes.MinuteText();
+        if (inv.Length > 0) { if (sb.Length > 0) sb.Append("; "); sb.Append(inv); }
+        string pw = PackwiselyPreview.MinuteText();
+        if (pw.Length > 0) { if (sb.Length > 0) sb.Append("; "); sb.Append(pw); }
         return sb.ToString();
     }
 
@@ -879,6 +1194,380 @@ public static class OtherMods
         if (gm == null || gm.World == null) return;
         compassTriedLate = true;
         MoveCompassCheck(PerfFixesMod.H, true);
+    }
+}
+
+// 11. (1.4.8) Inventory clicks (42 ms per picked-up item on the host). Nothing here touches items or their sync with the
+//     server: the moves run exactly as before; only who listens to "the inventory changed" and when the recipe list redraws.
+//     - SCore's "Resharpen" item button subscribes to every inventory change and never unsubscribes. Its buttons are made
+//       anew each time a sharpenable item is selected; the old ones stay subscribed for the rest of the game, and each one
+//       counts the whole inventory (and nearby containers) twice on every change. When the game throws a button away
+//       (a new item is selected), the inventory handlers that belong to that button are removed.
+//     - The recipe list was rebuilt (~19 ms on the host) after every click, also while an item hangs on the cursor. While an
+//       item is on the cursor or within 0.15 s of the last change it waits (never more than 1 s), so a pick-up and a put-down
+//       or a row of quick moves cost one rebuild.
+//     - Every inventory change is timed per listener; once a minute the slowest listeners are logged.
+public static class InventoryFixes
+{
+    const string Tag = PerfFixesMod.Tag;
+    public class Listener { public string Name; public long Ticks; public int Copies; }
+
+    static AccessTools.FieldRef<XUiM_PlayerInventory, XUiEvent_BackpackItemsChanged> backpackEvent;
+    static AccessTools.FieldRef<XUiM_PlayerInventory, XUiEvent_ToolbeltItemsChanged> toolbeltEvent;
+    static long lastChange;
+    static readonly long HoldTicks = Stopwatch.Frequency * 15 / 100;
+    static readonly long HoldMaxTicks = Stopwatch.Frequency;
+
+    public static void Install(Harmony harmony)
+    {
+        try
+        {
+            backpackEvent = AccessTools.FieldRefAccess<XUiM_PlayerInventory, XUiEvent_BackpackItemsChanged>("OnBackpackItemsChanged");
+            toolbeltEvent = AccessTools.FieldRefAccess<XUiM_PlayerInventory, XUiEvent_ToolbeltItemsChanged>("OnToolbeltItemsChanged");
+        }
+        catch (Exception e)
+        {
+            backpackEvent = null;
+            toolbeltEvent = null;
+            Log.Warning(Tag + "inventory change events not found (" + e.Message + "), item button and listener fixes are off");
+        }
+        InstallLeakFix(harmony);
+        InstallDispatch(harmony);
+        InstallRecipeHold(harmony);
+    }
+
+    // --- item buttons that stay subscribed (SCore ItemActionEntryResharpenSDX) ------------------------------------------
+    static int leaksRemoved;
+    static bool leakErrorTold;
+
+    // XUiC_ItemActionList.SetCraftingActionList throws the old buttons away and makes new ones (every time an item is
+    // selected; SCore adds its Resharpen button in a postfix of it). The buttons in the list before the call that are no longer
+    // in it after the call are gone: their inventory handlers are removed. Vanilla Repair removes its own in DisableEvents,
+    // so nothing is left of it to remove. Buttons still in the list are never touched.
+    static void InstallLeakFix(Harmony harmony)
+    {
+        if (backpackEvent == null || toolbeltEvent == null) return;
+        try
+        {
+            MethodInfo m = AccessTools.Method(typeof(XUiC_ItemActionList), "SetCraftingActionList");
+            if (m == null) { Log.Out(Tag + "item button list not found, its fix is off"); return; }
+            var pre = new HarmonyMethod(AccessTools.Method(typeof(InventoryFixes), "ActionListPrefix")) { priority = Priority.First };
+            var post = new HarmonyMethod(AccessTools.Method(typeof(InventoryFixes), "ActionListPostfix")) { priority = Priority.Last };
+            harmony.Patch(m, pre, post);
+            Log.Out(Tag + "item buttons: inventory handlers are let go when a button is thrown away (SCore 'Resharpen' kept them for good)");
+        }
+        catch (Exception e) { Log.Warning(Tag + "item button fix not installed: " + e.Message); }
+    }
+
+    public static void ActionListPrefix(XUiC_ItemActionList __instance, out BaseItemActionEntry[] __state)
+    {
+        List<BaseItemActionEntry> l = __instance.itemActionEntries;
+        __state = l == null || l.Count == 0 ? null : l.ToArray();
+    }
+
+    public static void ActionListPostfix(XUiC_ItemActionList __instance, BaseItemActionEntry[] __state)
+    {
+        if (__state == null) return;
+        try
+        {
+            XUi xui = __instance.xui;
+            XUiM_PlayerInventory inv = (object)xui == null ? null : xui.PlayerInventory;
+            if (inv == null) return;
+            List<BaseItemActionEntry> now = __instance.itemActionEntries;
+            XUiEvent_BackpackItemsChanged b = backpackEvent(inv);
+            if (b != null)
+            {
+                Delegate[] list = b.GetInvocationList();
+                for (int i = 0; i < list.Length; i++)
+                    if (Dropped(list[i].Target, __state, now))
+                    {
+                        inv.OnBackpackItemsChanged -= (XUiEvent_BackpackItemsChanged)list[i];
+                        leaksRemoved++;
+                    }
+            }
+            XUiEvent_ToolbeltItemsChanged t = toolbeltEvent(inv);
+            if (t != null)
+            {
+                Delegate[] list = t.GetInvocationList();
+                for (int i = 0; i < list.Length; i++)
+                    if (Dropped(list[i].Target, __state, now))
+                    {
+                        inv.OnToolbeltItemsChanged -= (XUiEvent_ToolbeltItemsChanged)list[i];
+                        leaksRemoved++;
+                    }
+            }
+        }
+        catch (Exception e)
+        {
+            if (!leakErrorTold) { leakErrorTold = true; Log.Warning(Tag + "item button fix: " + e.Message); }
+        }
+    }
+
+    static bool Dropped(object target, BaseItemActionEntry[] before, List<BaseItemActionEntry> now)
+    {
+        BaseItemActionEntry e = target as BaseItemActionEntry;
+        if (e == null || Array.IndexOf(before, e) < 0) return false;
+        if (now != null)
+            for (int i = 0; i < now.Count; i++)
+                if (ReferenceEquals(now[i], e)) return false;
+        return true;
+    }
+
+    // --- "the inventory changed": who listens and what it costs ---------------------------------------------------------
+    // The game's dispatchBackpackItemsChanged / dispatchToolbeltItemsChanged are: call the event, then RefreshCurrency.
+    // The timed version calls the same handlers in the same order (an exception stops it just the same), then RefreshCurrency.
+    // It is used only if the game's method is still exactly that; otherwise the time of the change is noted and the game's runs.
+    static readonly Dictionary<MethodInfo, Listener> listeners = new Dictionary<MethodInfo, Listener>();
+    static XUiEvent_BackpackItemsChanged bpCached;
+    static Delegate[] bpList;
+    static Listener[] bpStats;
+    static XUiEvent_ToolbeltItemsChanged tbCached;
+    static Delegate[] tbList;
+    static Listener[] tbStats;
+    static int backpackChanges, toolbeltChanges, depth;
+    static long changeTicks, currencyTicks;
+
+    static void InstallDispatch(Harmony harmony)
+    {
+        try
+        {
+            MethodInfo b = AccessTools.Method(typeof(XUiM_PlayerInventory), "dispatchBackpackItemsChanged", Type.EmptyTypes);
+            MethodInfo t = AccessTools.Method(typeof(XUiM_PlayerInventory), "dispatchToolbeltItemsChanged", Type.EmptyTypes);
+            if (b == null || t == null) { Log.Out(Tag + "inventory change dispatch not found, listener timing is off"); return; }
+            bool timed = backpackEvent != null && toolbeltEvent != null
+                && SameAsGame(b, "OnBackpackItemsChanged") && SameAsGame(t, "OnToolbeltItemsChanged");
+            harmony.Patch(b, new HarmonyMethod(AccessTools.Method(typeof(InventoryFixes), timed ? "BackpackPrefix" : "MarkPrefix")));
+            harmony.Patch(t, new HarmonyMethod(AccessTools.Method(typeof(InventoryFixes), timed ? "ToolbeltPrefix" : "MarkPrefix")));
+            Log.Out(Tag + (timed ? "inventory changes: each listener is timed (one line a minute)"
+                                 : "inventory change dispatch is not the expected one, listener timing is off"));
+        }
+        catch (Exception e) { Log.Warning(Tag + "inventory listener timing not installed: " + e.Message); }
+    }
+
+    // the method reads the event field, invokes it, calls RefreshCurrency and nothing else
+    static bool SameAsGame(MethodInfo m, string eventName)
+    {
+        bool field = false;
+        var calls = new List<string>();
+        foreach (CodeInstruction ci in PatchProcessor.GetOriginalInstructions(m))
+        {
+            FieldInfo f = ci.operand as FieldInfo;
+            MethodBase mb = ci.operand as MethodBase;
+            if (f != null) { if (f.Name == eventName) field = true; else return false; }
+            else if (mb != null) calls.Add(mb.Name);
+        }
+        return field && calls.Count == 2 && calls[0] == "Invoke" && calls[1] == "RefreshCurrency";
+    }
+
+    public static void MarkPrefix()
+    {
+        if (Thread.CurrentThread.ManagedThreadId == CraftCache.MainThreadId) lastChange = Stopwatch.GetTimestamp();
+    }
+
+    public static bool BackpackPrefix(XUiM_PlayerInventory __instance)
+    {
+        if (Thread.CurrentThread.ManagedThreadId != CraftCache.MainThreadId) return true;
+        long start = Stopwatch.GetTimestamp();
+        lastChange = start;
+        backpackChanges++;
+        depth++;
+        try
+        {
+            XUiEvent_BackpackItemsChanged ev = backpackEvent(__instance);
+            if (ev != null)
+            {
+                if (!ReferenceEquals(ev, bpCached))
+                {
+                    Delegate[] l = ev.GetInvocationList();
+                    bpStats = StatsFor(l);
+                    bpList = l;
+                    bpCached = ev;
+                }
+                Delegate[] list = bpList;
+                Listener[] stats = bpStats;
+                for (int i = 0; i < list.Length; i++)
+                {
+                    long t0 = Stopwatch.GetTimestamp();
+                    ((XUiEvent_BackpackItemsChanged)list[i])();
+                    stats[i].Ticks += Stopwatch.GetTimestamp() - t0;
+                }
+            }
+            long c0 = Stopwatch.GetTimestamp();
+            __instance.RefreshCurrency();
+            long end = Stopwatch.GetTimestamp();
+            currencyTicks += end - c0;
+            if (depth == 1) changeTicks += end - start;
+        }
+        finally { depth--; }
+        return false;
+    }
+
+    public static bool ToolbeltPrefix(XUiM_PlayerInventory __instance)
+    {
+        if (Thread.CurrentThread.ManagedThreadId != CraftCache.MainThreadId) return true;
+        long start = Stopwatch.GetTimestamp();
+        lastChange = start;
+        toolbeltChanges++;
+        depth++;
+        try
+        {
+            XUiEvent_ToolbeltItemsChanged ev = toolbeltEvent(__instance);
+            if (ev != null)
+            {
+                if (!ReferenceEquals(ev, tbCached))
+                {
+                    Delegate[] l = ev.GetInvocationList();
+                    tbStats = StatsFor(l);
+                    tbList = l;
+                    tbCached = ev;
+                }
+                Delegate[] list = tbList;
+                Listener[] stats = tbStats;
+                for (int i = 0; i < list.Length; i++)
+                {
+                    long t0 = Stopwatch.GetTimestamp();
+                    ((XUiEvent_ToolbeltItemsChanged)list[i])();
+                    stats[i].Ticks += Stopwatch.GetTimestamp() - t0;
+                }
+            }
+            long c0 = Stopwatch.GetTimestamp();
+            __instance.RefreshCurrency();
+            long end = Stopwatch.GetTimestamp();
+            currencyTicks += end - c0;
+            if (depth == 1) changeTicks += end - start;
+        }
+        finally { depth--; }
+        return false;
+    }
+
+    static Listener[] StatsFor(Delegate[] list)
+    {
+        var r = new Listener[list.Length];
+        var copies = new Dictionary<Listener, int>();
+        for (int i = 0; i < list.Length; i++)
+        {
+            MethodInfo m = list[i].Method;
+            Listener l;
+            if (!listeners.TryGetValue(m, out l)) { l = new Listener { Name = NameOf(m) }; listeners[m] = l; }
+            r[i] = l;
+            int n;
+            copies.TryGetValue(l, out n);
+            copies[l] = n + 1;
+        }
+        foreach (KeyValuePair<Listener, int> kv in copies) kv.Key.Copies = kv.Value;
+        return r;
+    }
+
+    static string NameOf(MethodInfo m)
+    {
+        Type t = m.DeclaringType;
+        while (t != null && t.IsNested && t.Name.StartsWith("<")) t = t.DeclaringType;
+        string asm = m.DeclaringType == null ? "?" : m.DeclaringType.Assembly.GetName().Name;
+        string n = (t == null ? "?" : t.Name) + "." + m.Name;
+        return asm == "Assembly-CSharp" ? n : n + " [" + asm + "]";
+    }
+
+    // --- recipe list rebuild held while items are being moved -----------------------------------------------------------
+    static readonly Dictionary<XUiC_RecipeList, long> holdSince = new Dictionary<XUiC_RecipeList, long>();
+    static int holds;
+    static bool holdErrorTold;
+
+    static void InstallRecipeHold(Harmony harmony)
+    {
+        try
+        {
+            MethodInfo m = AccessTools.Method(typeof(XUiC_RecipeList), "Update", new Type[] { typeof(float) });
+            if (m == null || m.DeclaringType != typeof(XUiC_RecipeList)) { Log.Out(Tag + "recipe list update not found, its hold is off"); return; }
+            harmony.Patch(m, new HarmonyMethod(AccessTools.Method(typeof(InventoryFixes), "RecipePrefix")),
+                new HarmonyMethod(AccessTools.Method(typeof(InventoryFixes), "RecipePostfix")));
+            Log.Out(Tag + "recipe list: rebuilt once items are put down, not on every click (at most 1 s later)");
+        }
+        catch (Exception e) { Log.Warning(Tag + "recipe list hold not installed: " + e.Message); }
+    }
+
+    // the list only redraws (resortRecipes) when IsDirty is set; holding it = clearing IsDirty for this frame and setting it back
+    public static void RecipePrefix(XUiC_RecipeList __instance, out bool __state)
+    {
+        __state = false;
+        if (!__instance.IsDirty || !__instance.resortRecipes) return;
+        long now = Stopwatch.GetTimestamp();
+        bool busy = now - lastChange < HoldTicks;
+        if (!busy)
+        {
+            try
+            {
+                XUi xui = __instance.xui;
+                XUiC_DragAndDropWindow dd = (object)xui == null ? null : xui.DragAndDropWindow;
+                busy = dd != null && !dd.CurrentStack.IsEmpty();
+            }
+            catch (Exception e)
+            {
+                if (!holdErrorTold) { holdErrorTold = true; Log.Warning(Tag + "recipe list hold: " + e.Message); }
+            }
+        }
+        long since;
+        if (!busy) { if (holdSince.Count > 0) holdSince.Remove(__instance); return; }
+        if (!holdSince.TryGetValue(__instance, out since)) { since = now; holdSince[__instance] = now; holds++; }
+        if (now - since >= HoldMaxTicks) { holdSince.Remove(__instance); return; }
+        __instance.IsDirty = false;
+        __state = true;
+    }
+
+    public static void RecipePostfix(XUiC_RecipeList __instance, bool __state)
+    {
+        if (__state) __instance.IsDirty = true;
+    }
+
+    public static string MinuteText()
+    {
+        var sb = new StringBuilder();
+        int changes = backpackChanges + toolbeltChanges;
+        if (changes > 0)
+        {
+            sb.Append("inventory changes ").Append(backpackChanges).Append(" backpack + ").Append(toolbeltChanges)
+              .Append(" toolbelt, ").Append((changeTicks * Probes.TickMs / changes).ToString("0.0")).Append(" ms each (")
+              .Append(bpList == null ? 0 : bpList.Length).Append(" + ").Append(tbList == null ? 0 : tbList.Length).Append(" listeners)");
+            var byName = new Dictionary<string, double>();
+            var copies = new Dictionary<string, int>();
+            foreach (Listener l in listeners.Values)
+            {
+                if (l.Ticks <= 0) continue;
+                double v;
+                byName.TryGetValue(l.Name, out v);
+                byName[l.Name] = v + l.Ticks * Probes.TickMs;
+                int c;
+                copies.TryGetValue(l.Name, out c);
+                copies[l.Name] = Math.Max(c, l.Copies);
+                l.Ticks = 0;
+            }
+            var top = new List<KeyValuePair<string, double>>(byName);
+            top.Sort((x, y) => y.Value.CompareTo(x.Value));
+            int shown = 0;
+            for (int i = 0; i < top.Count && shown < 5; i++)
+            {
+                if (top[i].Value < 1) break;
+                sb.Append(shown == 0 ? ", slowest listeners: " : ", ").Append(top[i].Key).Append(' ')
+                  .Append(top[i].Value.ToString("0")).Append(" ms");
+                int c = copies[top[i].Key];
+                if (c > 1) sb.Append(" (").Append(c).Append(" copies)");
+                shown++;
+            }
+            double cur = currencyTicks * Probes.TickMs;
+            if (cur >= 1) sb.Append(", money count ").Append(cur.ToString("0")).Append(" ms");
+        }
+        if (leaksRemoved > 0)
+        {
+            if (sb.Length > 0) sb.Append("; ");
+            sb.Append("item buttons: ").Append(leaksRemoved).Append(" leftover inventory handlers let go");
+        }
+        if (holds > 0)
+        {
+            if (sb.Length > 0) sb.Append("; ");
+            sb.Append("recipe list rebuild held ").Append(holds).Append("x while items were moved");
+        }
+        backpackChanges = toolbeltChanges = leaksRemoved = holds = 0;
+        changeTicks = currencyTicks = 0;
+        return sb.ToString();
     }
 }
 
@@ -1231,7 +1920,7 @@ public static class UnloadScheduler
 // nanoseconds; results are summed and written once a minute by PerfMonitor.
 public static class Probes
 {
-    public class Stat { public string Name; public long Ticks; public long Calls; public bool PerFrame; public bool Quiet; }
+    public class Stat { public string Name; public long Ticks; public long Calls; public bool PerFrame; public bool Quiet; public long Mem; }
     public static readonly Dictionary<MethodBase, Stat> Stats = new Dictionary<MethodBase, Stat>();
     public static readonly List<Stat> Order = new List<Stat>();
     public static readonly double TickMs = 1000.0 / Stopwatch.Frequency;
@@ -1240,13 +1929,13 @@ public static class Probes
     public static void Install(Harmony harmony)
     {
         mainThread = Thread.CurrentThread.ManagedThreadId;
-        Add(harmony, "GameManager", "gmUpdate", null, "Game", true);
-        Add(harmony, "XUi", "OnUpdateDeltaTime", null, "UI", true);
+        Add(harmony, "GameManager", "gmUpdate", null, "Game", true, false, false, true);
+        Add(harmony, "XUi", "OnUpdateDeltaTime", null, "UI", true, false, false, true);
         Add(harmony, "XUiC_SkillWindowGroup", "Update", null, "SkillsWindow", true);
         Add(harmony, "XUiC_SkillEntry", "Update", null, "SkillEntries", true);
         Add(harmony, "XUiC_SkillCraftingInfoWindow", "Update", null, "SkillCraftInfo", true);
         Add(harmony, "XUiC_SkillPerkInfoWindow", "Update", null, "SkillPerkInfo", true);
-        Add(harmony, "XUiC_ItemStack", "Update", null, "ItemSlots", true);
+        Add(harmony, "XUiC_ItemStack", "Update", null, "ItemSlots", true, false, false, true);
         Add(harmony, "XUiC_RecipeList", "Update", null, "RecipeListUpd", true);
         Add(harmony, "XUiC_RecipeList", "BuildRecipeInfosList", null, "RecipeListBuild", false);
         Add(harmony, "XUiC_CraftingQueue", "Update", null, "CraftQueue", true);
@@ -1318,13 +2007,13 @@ public static class Probes
         for (int i = 0; i < steps.GetLength(0); i++)
         {
             Type[] args = steps[i, 1] == "TickEntitiesSlice" ? Type.EmptyTypes : null;
-            if (Add(harmony, steps[i, 0], steps[i, 1], args, steps[i, 2], true, false, true)) ok++;
+            if (Add(harmony, steps[i, 0], steps[i, 1], args, steps[i, 2], true, false, true, true)) ok++;
             else missing.Add(steps[i, 2]);
         }
         Log.Out(PerfFixesMod.Tag + "freeze probes on " + ok + " game update steps" + (missing.Count > 0 ? " (not found: " + string.Join(", ", missing.ToArray()) + ")" : ""));
     }
 
-    static bool Add(Harmony harmony, string typeName, string method, Type[] args, string name, bool perFrame, bool outer = false, bool quiet = false)
+    static bool Add(Harmony harmony, string typeName, string method, Type[] args, string name, bool perFrame, bool outer = false, bool quiet = false, bool mem = false)
     {
         try
         {
@@ -1345,8 +2034,8 @@ public static class Probes
             Order.Add(s);
             if (name == "UI") UiStat = s;
             else if (name == "Game") GameStat = s;
-            var pre = new HarmonyMethod(AccessTools.Method(typeof(Probes), "Prefix"));
-            var post = new HarmonyMethod(AccessTools.Method(typeof(Probes), "Postfix"));
+            var pre = new HarmonyMethod(AccessTools.Method(typeof(Probes), mem ? "PrefixMem" : "Prefix"));
+            var post = new HarmonyMethod(AccessTools.Method(typeof(Probes), mem ? "PostfixMem" : "Postfix"));
             if (outer) { pre.priority = Priority.First; post.priority = Priority.Last; }
             harmony.Patch(m, pre, post);
             return true;
@@ -1359,12 +2048,29 @@ public static class Probes
     public static void Postfix(long __state, MethodBase __originalMethod)
     {
         if (Thread.CurrentThread.ManagedThreadId != mainThread) return;
+        Record(__originalMethod, Stopwatch.GetTimestamp() - __state, 0);
+    }
+
+    // 1.4.9: the game update, the UI and the game's steps also count what they allocate
+    public struct MemState { public long T, M; }
+
+    public static void PrefixMem(out MemState __state) { __state.T = Stopwatch.GetTimestamp(); __state.M = Alloc.Now(); }
+
+    public static void PostfixMem(MemState __state, MethodBase __originalMethod)
+    {
+        if (Thread.CurrentThread.ManagedThreadId != mainThread) return;
+        long d = Stopwatch.GetTimestamp() - __state.T;
+        Record(__originalMethod, d, Alloc.Since(__state.M));
+    }
+
+    static void Record(MethodBase method, long d, long dm)
+    {
         Stat s;
-        if (__originalMethod != null && Stats.TryGetValue(__originalMethod, out s))
+        if (method != null && Stats.TryGetValue(method, out s))
         {
-            long d = Stopwatch.GetTimestamp() - __state;
             s.Ticks += d;
             s.Calls++;
+            s.Mem += dm;
             if (ReferenceEquals(s, UiStat)) UiFrame += d;
             else if (ReferenceEquals(s, GameStat))
             {
@@ -1462,6 +2168,29 @@ public static class Probes
         return sb.ToString();
     }
 
+    // 1.4.9: once a minute, what the game update (and its heaviest steps), the UI and the item slots allocated
+    public static string MemText()
+    {
+        long game = 0, ui = 0, slots = 0;
+        var l = new List<KeyValuePair<string, long>>();
+        foreach (Stat s in Order)
+        {
+            if (ReferenceEquals(s, GameStat)) game = s.Mem;
+            else if (ReferenceEquals(s, UiStat)) ui = s.Mem;
+            else if (s.Name == "ItemSlots") slots = s.Mem;
+            else if (s.Quiet && s.Mem >= 256 * 1024) l.Add(new KeyValuePair<string, long>(s.Name, s.Mem));
+            s.Mem = 0;
+        }
+        if (game + ui + slots <= 0) return "";
+        l.Sort((a, b) => b.Value.CompareTo(a.Value));
+        var sb = new StringBuilder();
+        sb.Append("game update ").Append(Alloc.Mb(game));
+        for (int i = 0; i < l.Count && i < 8; i++) sb.Append(i == 0 ? " (" : "; ").Append(l[i].Key).Append(' ').Append(Alloc.Mb(l[i].Value));
+        if (l.Count > 0) sb.Append(')');
+        sb.Append("; UI ").Append(Alloc.Mb(ui)).Append(" (item slots ").Append(Alloc.Mb(slots)).Append(')');
+        return sb.ToString();
+    }
+
     // 1.4.6: slow window opens are summed per window and written once a minute (a line for each open spammed the console)
     static readonly Dictionary<string, double[]> slowOpens = new Dictionary<string, double[]>();   // id -> {count, sum ms, max ms}
 
@@ -1522,6 +2251,246 @@ public static class Probes
     }
 }
 
+// 12. (1.4.9) Freezes of 130-220 ms in the engine's "ScriptRunBehaviourLateUpdate" / "FixedUpdate" steps while the game's update
+//     and the UI were quick: those steps run every script's LateUpdate / FixedUpdate, and nothing said whose. A minute into a
+//     world, the mods' own per-frame scripts (Update, LateUpdate, FixedUpdate of their MonoBehaviours) and the game's own
+//     LateUpdate / FixedUpdate scripts are timed for good, only those nobody else patches: two time stamps a call. A call of
+//     20 ms or more is named in the freeze line ("scripts: ...") and counted in a line once a minute. The wrapping is spread
+//     over frames (a few ms each). If they turn out to be called so often that the timing would cost frame time, it is taken
+//     off again. Nothing they do changes.
+public static class SlowScripts
+{
+    const double SlowMs = 20.0;
+    const double ScanBudgetMs = 3.0, PatchBudgetMs = 4.0;
+    const int CheckFrames = 600, MaxCallsPerFrame = 3000;
+    static readonly long SlowTicks = (long)(Stopwatch.Frequency * SlowMs / 1000.0);
+    static int mainThread = -1;
+    static float inWorld;
+    enum Stage { Waiting, Scanning, Wrapping, Checking, Done }
+    static Stage stage = Stage.Waiting;
+    static List<Assembly> asms;
+    static int asmCursor, patchCursor, wrapped, failed, checkFrames;
+    static long calls;
+    static MethodInfo preM, finM;
+    static readonly List<MethodInfo> todo = new List<MethodInfo>();
+    static readonly List<MethodInfo> done = new List<MethodInfo>();
+    static readonly Dictionary<MethodBase, string> label = new Dictionary<MethodBase, string>();
+    static readonly Dictionary<MethodBase, long[]> minute = new Dictionary<MethodBase, long[]>();   // {calls, max ticks}
+    const int Keep = 3;
+    static readonly MethodBase[] curM = new MethodBase[Keep], lastM = new MethodBase[Keep];
+    static readonly long[] curT = new long[Keep], lastT = new long[Keep];
+    static int curN, lastN;
+
+    public static void OnGameUpdate(ref ModEvents.SGameUpdateData _data)
+    {
+        if (stage == Stage.Done) return;
+        try
+        {
+            GameManager gm = GameManager.Instance;
+            if (gm == null || GameManager.IsDedicatedServer || gm.World == null || gm.World.GetPrimaryPlayer() == null) { inWorld = 0f; return; }
+            if (mainThread < 0) mainThread = Thread.CurrentThread.ManagedThreadId;
+            switch (stage)
+            {
+                case Stage.Waiting:
+                    inWorld += Time.unscaledDeltaTime;
+                    if (inWorld < 60f) return;
+                    stage = Stage.Scanning;
+                    asmCursor = 0;
+                    asms = null;
+                    try { asms = ModManager.GetLoadedAssemblies(); } catch (Exception) { }
+                    if (asms == null) { stage = Stage.Done; Log.Out(PerfFixesMod.Tag + "slow script timing: mod list not available, off"); }
+                    return;
+                case Stage.Scanning: Scan(); return;
+                case Stage.Wrapping: Wrap(); return;
+                case Stage.Checking:
+                    if (++checkFrames < CheckFrames) return;
+                    long perFrame = calls / CheckFrames;
+                    if (perFrame > MaxCallsPerFrame)
+                    {
+                        UnwrapAll();
+                        Log.Out(PerfFixesMod.Tag + "slow script timing off again: " + perFrame + " calls a frame, the timing itself would cost frame time");
+                    }
+                    else Log.Out(PerfFixesMod.Tag + "slow script timing: " + perFrame + " timed calls a frame");
+                    stage = Stage.Done;
+                    return;
+            }
+        }
+        catch (Exception e) { stage = Stage.Done; Log.Warning(PerfFixesMod.Tag + "slow script timing: " + e.Message); }
+    }
+
+    // the mods' assemblies, then the game's own (LateUpdate / FixedUpdate only), a few hundred types a frame
+    static Type[] types;
+    static int typeCursor;
+    static string asmMod;
+    static bool asmIsGame;
+
+    static void Scan()
+    {
+        long start = Stopwatch.GetTimestamp();
+        Assembly self = typeof(SlowScripts).Assembly;
+        Assembly game = typeof(GameManager).Assembly;
+        while ((Stopwatch.GetTimestamp() - start) * Probes.TickMs < ScanBudgetMs)
+        {
+            if (types == null || typeCursor >= types.Length)
+            {
+                types = null;
+                if (asmCursor > asms.Count) break;
+                Assembly a = asmCursor < asms.Count ? asms[asmCursor] : game;
+                asmCursor++;
+                if (a == null || a == self || a.IsDynamic || (a == game && asmCursor <= asms.Count)) continue;
+                asmIsGame = a == game;
+                try { types = a.GetTypes(); }
+                catch (ReflectionTypeLoadException e) { types = e.Types; }
+                catch (Exception) { types = null; }
+                typeCursor = 0;
+                asmMod = asmIsGame ? "game" : a.GetName().Name;
+                if (!asmIsGame) try { Mod m = ModManager.GetModForAssembly(a); if (m != null) asmMod = m.Name; } catch (Exception) { }
+                continue;
+            }
+            int end = Math.Min(types.Length, typeCursor + 200);
+            for (; typeCursor < end; typeCursor++)
+            {
+                Type t = types[typeCursor];
+                try
+                {
+                    if (t == null || t.ContainsGenericParameters || !typeof(MonoBehaviour).IsAssignableFrom(t)) continue;
+                    foreach (MethodInfo mi in t.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                    {
+                        string n = mi.Name;
+                        if (n != "LateUpdate" && n != "FixedUpdate" && (asmIsGame || n != "Update")) continue;
+                        if (mi.GetParameters().Length != 0 || label.ContainsKey(mi)) continue;
+                        if (asmIsGame ? !GameMethodOk(mi) : !ModProfiler.Patchable(mi, self)) continue;
+                        label[mi] = asmMod + " " + t.Name + "." + n;
+                        todo.Add(mi);
+                    }
+                }
+                catch (Exception) { }
+            }
+        }
+        if (types != null || asmCursor <= asms.Count) return;
+        asms = null;
+        patchCursor = 0;
+        stage = Stage.Wrapping;
+    }
+
+    // a game script method: plain, and not patched by another mod (rebuilding those costs, and the mod's own code would
+    // be counted as the game's)
+    static bool GameMethodOk(MethodInfo m)
+    {
+        if (m.IsAbstract || m.ContainsGenericParameters || m.DeclaringType == null || m.DeclaringType.ContainsGenericParameters) return false;
+        if ((m.GetMethodImplementationFlags() & (MethodImplAttributes.InternalCall | MethodImplAttributes.Native)) != 0) return false;
+        try
+        {
+            Patches info = Harmony.GetPatchInfo(m);
+            if (info != null)
+                foreach (string o in info.Owners)
+                    if (o != PerfFixesMod.HarmonyId) return false;
+        }
+        catch (Exception) { return false; }
+        return true;
+    }
+
+    static void Wrap()
+    {
+        Harmony h = PerfFixesMod.H;
+        if (h == null) { stage = Stage.Done; return; }
+        if (preM == null)
+        {
+            preM = AccessTools.Method(typeof(SlowScripts), "Prefix");
+            finM = AccessTools.Method(typeof(SlowScripts), "Finalizer");
+        }
+        var pre = new HarmonyMethod(preM);
+        var fin = new HarmonyMethod(finM);
+        long start = Stopwatch.GetTimestamp();
+        while (patchCursor < todo.Count && (Stopwatch.GetTimestamp() - start) * Probes.TickMs < PatchBudgetMs)
+        {
+            MethodInfo m = todo[patchCursor++];
+            try { h.Patch(m, prefix: pre, finalizer: fin); wrapped++; done.Add(m); }
+            catch (Exception) { failed++; label.Remove(m); }
+        }
+        if (patchCursor < todo.Count) return;
+        todo.Clear();
+        calls = 0;
+        checkFrames = 0;
+        stage = Stage.Checking;
+        Log.Out(PerfFixesMod.Tag + "slow script timing on: " + wrapped + " per-frame script methods (mods' Update/LateUpdate/FixedUpdate, the game's LateUpdate/FixedUpdate)"
+            + (failed > 0 ? ", " + failed + " could not be wrapped" : "") + "; calls of " + SlowMs + " ms or more are named in freeze lines");
+    }
+
+    static void UnwrapAll()
+    {
+        Harmony h = PerfFixesMod.H;
+        foreach (MethodInfo m in done)
+        {
+            try { h.Unpatch(m, preM); } catch (Exception) { }
+            try { h.Unpatch(m, finM); } catch (Exception) { }
+        }
+        done.Clear();
+        minute.Clear();
+        curN = lastN = 0;
+    }
+
+    public static void Prefix(out long __state) { calls++; __state = Stopwatch.GetTimestamp(); }
+
+    public static void Finalizer(long __state, MethodBase __originalMethod)
+    {
+        long d = Stopwatch.GetTimestamp() - __state;
+        if (d < SlowTicks || __originalMethod == null || Thread.CurrentThread.ManagedThreadId != mainThread) return;
+        long[] s;
+        if (!minute.TryGetValue(__originalMethod, out s)) { s = new long[2]; minute[__originalMethod] = s; }
+        s[0]++;
+        if (d > s[1]) s[1] = d;
+        if (curN < Keep) { curM[curN] = __originalMethod; curT[curN] = d; curN++; return; }
+        int min = 0;
+        for (int i = 1; i < Keep; i++) if (curT[i] < curT[min]) min = i;
+        if (d > curT[min]) { curM[min] = __originalMethod; curT[min] = d; }
+    }
+
+    // At the start of every engine frame (with FrameParts' frame), so a freeze line gets the same frame as its engine steps.
+    public static void TakeFrame()
+    {
+        for (int i = 0; i < curN; i++) { lastM[i] = curM[i]; lastT[i] = curT[i]; curM[i] = null; }
+        lastN = curN;
+        curN = 0;
+    }
+
+    static string Label(MethodBase m)
+    {
+        string s;
+        if (m != null && label.TryGetValue(m, out s)) return s;
+        return m == null ? "?" : m.Name;
+    }
+
+    public static string FrameText()   // only for a freeze
+    {
+        if (lastN == 0) return "";
+        var sb = new StringBuilder("scripts: ");
+        for (int i = 0; i < lastN; i++)
+        {
+            if (i > 0) sb.Append(", ");
+            sb.Append(Label(lastM[i])).Append(' ').Append(Math.Round(lastT[i] * Probes.TickMs)).Append(" ms");
+        }
+        return sb.ToString();
+    }
+
+    public static string MinuteText()
+    {
+        if (minute.Count == 0) return "";
+        var l = new List<KeyValuePair<MethodBase, long[]>>(minute);
+        l.Sort((a, b) => b.Value[1].CompareTo(a.Value[1]));
+        var sb = new StringBuilder();
+        for (int i = 0; i < l.Count && i < 6; i++)
+        {
+            if (i > 0) sb.Append("; ");
+            sb.Append(Label(l[i].Key)).Append(' ').Append(l[i].Value[0]).Append("x, max ").Append(Math.Round(l[i].Value[1] * Probes.TickMs)).Append(" ms");
+        }
+        minute.Clear();
+        return sb.ToString();
+    }
+
+    public static void ClearMinute() { minute.Clear(); }
+}
+
 public static class PerfMonitor
 {
     const float HitchSeconds = 0.15f;
@@ -1548,6 +2517,7 @@ public static class PerfMonitor
             if (player == null) { Reset(); return; }
             float dt = Time.unscaledDeltaTime;
             Probes.TakeFrame();
+            if (!FrameParts.Installed) SlowScripts.TakeFrame();
             int gc = GC.CollectionCount(0);
             bool gcRan = lastGc >= 0 && gc != lastGc;
             lastGc = gc;
@@ -1555,6 +2525,10 @@ public static class PerfMonitor
             long heap = GC.GetTotalMemory(false);
             bool heapDrop = lastHeap > 0 && heap < lastHeap - HeapDropBytes;
             lastHeap = heap;
+            // 1.4.9: allocations this frame (exact: the main thread's; else the heap's growth, frames with a GC left out)
+            long am = Alloc.Exact ? Alloc.Now() : heap;
+            if (lastAlloc > 0 && am > lastAlloc && (Alloc.Exact || !(gcRan || heapDrop))) allocWindow += am - lastAlloc;
+            lastAlloc = am;
             float msNow = dt * 1000f;
             if (gcRan || heapDrop)
             {
@@ -1595,6 +2569,8 @@ public static class PerfMonitor
                     + "; cpu: " + Probes.FrameText();
                 string eng = FrameParts.LastFrameText();
                 if (eng.Length > 0) pendingWhat += "; engine: " + eng;
+                string scripts = SlowScripts.FrameText();
+                if (scripts.Length > 0) pendingWhat += "; " + scripts;
                 pendingFrames = 3;   // the next frames may still show the GC that caused it
             }
             if (now - windowStart >= Interval) { Flush(gm, player); windowStart = now; }
@@ -1603,7 +2579,7 @@ public static class PerfMonitor
     }
 
     const long HeapDropBytes = 32L * 1024 * 1024;
-    static long lastHeap;
+    static long lastHeap, lastAlloc, allocWindow;
     static float prev1, prev2, prev3, gcPauseMs;
     static int pendingFrames;
     static bool pendingGc;
@@ -1631,6 +2607,7 @@ public static class PerfMonitor
         playingFor = 0f;
         lastGc = -1;
         lastHeap = 0;
+        lastAlloc = 0;
         pendingFrames = 0;
         ClearWindow();
     }
@@ -1638,13 +2615,16 @@ public static class PerfMonitor
     static void ClearWindow()
     {
         frameMs.Clear();
+        allocWindow = 0;
         over50 = over150 = gcCount = gcHitches = 0;
         gcPauseMs = 0f;
         worstMs = 0f;
         worstWhat = "";
         Probes.Report(0);
         Probes.StepsText(0);
+        Probes.MemText();
         Probes.ClearSlowOpens();
+        SlowScripts.ClearMinute();
         FrameParts.Clear();
         CraftCache.Hits = CraftCache.Misses = 0;
     }
@@ -1682,7 +2662,8 @@ public static class PerfMonitor
         sb.Append(" | GC ").Append(gcCount);
         if (gcPauseMs > 0f) sb.Append(" (slowest frame near GC ").Append(Mathf.RoundToInt(gcPauseMs)).Append(" ms)");
         if (gcHitches > 0) sb.Append(" GC freezes ").Append(gcHitches);
-        sb.Append(" heap ").Append(heapMb).Append("MB unity ").Append(unityMb).Append("MB");
+        sb.Append(" heap ").Append(heapMb).Append("MB unity ").Append(unityMb).Append("MB ")
+          .Append(Alloc.Kind).Append(' ').Append(Alloc.Mb(allocWindow)).Append("MB");
         sb.Append(" | ents ").Append(ents).Append(" zombies ").Append(zombies).Append(" players ").Append(players)
           .Append(" (entity objects in memory ").Append(Entity.InstanceCount).Append(')');
         sb.Append(" | ").Append(biome).Append(' ').Append(Mathf.RoundToInt(pos.x)).Append(',').Append(Mathf.RoundToInt(pos.z));
@@ -1699,6 +2680,8 @@ public static class PerfMonitor
         if (cpu.Length > 0) Log.Out(PerfFixesMod.Tag + "cpu: " + cpu);
         string steps = Probes.StepsText(n);
         if (steps.Length > 0) Log.Out(PerfFixesMod.Tag + "game steps ms/frame: " + steps);
+        string mem = Probes.MemText();
+        if (mem.Length > 0) Log.Out(PerfFixesMod.Tag + "memory " + Alloc.Kind + " this minute, MB: " + mem);
         try { FrameParts.WriteMinute(); } catch (Exception e) { Log.Warning(PerfFixesMod.Tag + "engine: " + e.Message); }
         try
         {
@@ -1706,10 +2689,13 @@ public static class PerfMonitor
             if (opens.Length > 0) Log.Out(PerfFixesMod.Tag + "windows slow to open (over 50 ms): " + opens);
             string other = OtherMods.MinuteText();
             if (other.Length > 0) Log.Out(PerfFixesMod.Tag + "other mods: " + other);
+            string slow = SlowScripts.MinuteText();
+            if (slow.Length > 0) Log.Out(PerfFixesMod.Tag + "slow script calls (20 ms or more): " + slow);
         }
         catch (Exception) { }
 
         frameMs.Clear();
+        allocWindow = 0;
         over50 = over150 = gcCount = gcHitches = 0;
         gcPauseMs = 0f;
         worstMs = 0f;
@@ -1717,18 +2703,34 @@ public static class PerfMonitor
         CraftCache.Hits = CraftCache.Misses = 0;
     }
 
+    // 1.4.9: built only when the open modal windows change (it was a new string every frame)
+    static int modalSig = int.MinValue;
+    static string modalText = "";
+
     static string ModalWindows()
     {
         LocalPlayerUI ui = LocalPlayerUI.GetUIForPrimaryPlayer();
         if (ui == null || ui.windowManager == null || ui.windowManager.openWindows == null) return "";
-        var sb = new StringBuilder();
-        foreach (GUIWindow w in ui.windowManager.openWindows)
+        List<GUIWindow> open = ui.windowManager.openWindows;
+        int sig = 17;
+        for (int i = 0; i < open.Count; i++)
         {
+            GUIWindow w = open[i];
+            if (w == null || !w.isModal) continue;
+            sig = unchecked(sig * 31 + System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(w));
+        }
+        if (sig == modalSig) return modalText;
+        var sb = new StringBuilder();
+        for (int i = 0; i < open.Count; i++)
+        {
+            GUIWindow w = open[i];
             if (w == null || !w.isModal) continue;
             if (sb.Length > 0) sb.Append(',');
             sb.Append(w.Id);
         }
-        return sb.ToString();
+        modalSig = sig;
+        modalText = sb.ToString();
+        return modalText;
     }
 
     static string Diff(string before, string now)
@@ -1764,6 +2766,7 @@ public static class ModProfiler
         public int Rank;                   // 0 scripts and per-frame handlers, 1 patches on per-frame game methods, 2 the rest
         public long Self, Incl, Calls;
         public long MaxSelf;               // slowest single call (own time): window opening and other one-off lags
+        public long MemSelf;               // 1.4.9: bytes allocated by its own code (see Alloc)
         public bool Patched;
         public int Frames;                 // frames it was measured for, when taken off early for being called too often
     }
@@ -1791,6 +2794,10 @@ public static class ModProfiler
     static bool active;
     static int depth;
     static readonly long[] child = new long[256];
+    static readonly long[] childMem = new long[256];
+    static long memMeasured;   // allocated inside all measured mod methods (outermost calls)
+
+    public struct PState { public long T, M; }
 
     public static void OnGameUpdate(ref ModEvents.SGameUpdateData _data)
     {
@@ -1908,12 +2915,60 @@ public static class ModProfiler
             + " could not be) in " + patchSeconds.ToString("0.0") + " s, slowest " + Math.Round(slowestPatchMs) + " ms (" + slowestPatch + "), measuring now"
             + (cursor < targets.Count ? "; time limit hit, the rest is not measured" : ""));
         Calibrate(pre, fin);
-        foreach (Target t in targets) { t.Self = t.Incl = t.Calls = t.MaxSelf = 0; t.Frames = 0; }
-        depth = 0; child[0] = 0;
+        foreach (Target t in targets) { t.Self = t.Incl = t.Calls = t.MaxSelf = t.MemSelf = 0; t.Frames = 0; }
+        depth = 0; child[0] = 0; childMem[0] = 0; memMeasured = 0;
         frames = 0; frameMsSum = 0;
         phase = Phase.Measuring;
         phaseStart = Time.realtimeSinceStartup;
+        memAtStart = Alloc.Now();
         active = true;
+    }
+
+    static long memAtStart;
+
+    static double MemPerMin(Target t, int n)
+    {
+        double scale = t.Frames > 0 ? (double)n / t.Frames : 1.0;
+        return t.MemSelf * scale * 60.0 / Math.Max(1.0, measureSeconds);
+    }
+
+    // 1.4.9: what the mods' own code allocated while measured, per mod and the heaviest methods
+    static void WriteMemoryReport(int n)
+    {
+        double perMin = 60.0 / Math.Max(1.0, measureSeconds);
+        var perMod = new Dictionary<string, double>();
+        foreach (Target t in targets)
+        {
+            if (t.MemSelf <= 0) continue;
+            double v;
+            perMod.TryGetValue(t.Mod, out v);
+            perMod[t.Mod] = v + MemPerMin(t, n);
+        }
+        var sb = new StringBuilder(PerfFixesMod.Tag);
+        sb.Append("prof memory ").Append(Alloc.Kind).Append(" by mod code, MB/min: ").Append(Alloc.Mb(memMeasured * perMin)).Append(" in all");
+        if (Alloc.Exact) sb.Append(" of ").Append(Alloc.Mb(Alloc.Since(memAtStart) * perMin)).Append(" on the main thread");
+        var mods = new List<KeyValuePair<string, double>>(perMod);
+        mods.Sort((a, b) => b.Value.CompareTo(a.Value));
+        int shown = 0;
+        foreach (var kv in mods)
+        {
+            if (kv.Value < 0.1 * 1024 * 1024 || shown >= 20) break;
+            sb.Append(shown == 0 ? ": " : "; ").Append(kv.Key).Append(' ').Append(Alloc.Mb(kv.Value));
+            shown++;
+        }
+        Log.Out(sb.ToString());
+        var sorted = new List<Target>(targets);
+        sorted.Sort((a, b) => MemPerMin(b, n).CompareTo(MemPerMin(a, n)));
+        int lines = 0;
+        foreach (Target t in sorted)
+        {
+            double mb = MemPerMin(t, n);
+            if (lines >= 15 || mb < 0.2 * 1024 * 1024) break;
+            lines++;
+            double perCall = t.Calls > 0 ? t.MemSelf / (double)t.Calls : 0;
+            Log.Out(PerfFixesMod.Tag + "prof memory " + Alloc.Mb(mb) + " MB/min (" + Math.Round(perCall / 1024.0, 1) + " KB a call, "
+                + (t.Calls / (double)(t.Frames > 0 ? t.Frames : n)).ToString("0.#") + " calls/frame): " + t.Mod + ": " + t.Label);
+        }
     }
 
     // The timing itself adds a little to every measured call (two timestamps, Harmony's finalizer frame). Nothing for a
@@ -2006,21 +3061,27 @@ public static class ModProfiler
         Tip("PerfFixes: замер закончен, результат в логе игры.");
     }
 
-    public static void Prefix(out long __state)
+    public static void Prefix(out PState __state)
     {
-        if (!active || depth >= 254 || Thread.CurrentThread.ManagedThreadId != mainThread) { __state = 0; return; }
+        if (!active || depth >= 254 || Thread.CurrentThread.ManagedThreadId != mainThread) { __state = default(PState); return; }
         depth++;
         child[depth] = 0;
-        __state = Stopwatch.GetTimestamp();
+        childMem[depth] = 0;
+        __state.M = Alloc.Now();
+        __state.T = Stopwatch.GetTimestamp();
     }
 
-    public static void Finalizer(long __state, MethodBase __originalMethod)
+    public static void Finalizer(PState __state, MethodBase __originalMethod)
     {
-        if (__state == 0) return;
-        long d = Stopwatch.GetTimestamp() - __state;
+        if (__state.T == 0) return;
+        long d = Stopwatch.GetTimestamp() - __state.T;
+        long dm = Alloc.Since(__state.M);
         long c = child[depth];
+        long cm = childMem[depth];
         if (depth > 0) depth--;
         child[depth] += d;
+        childMem[depth] += dm;
+        if (depth == 0) memMeasured += dm;
         Target t;
         if (__originalMethod != null && map.TryGetValue(__originalMethod, out t))
         {
@@ -2028,6 +3089,7 @@ public static class ModProfiler
             t.Incl += d;
             t.Self += own;
             if (own > t.MaxSelf) t.MaxSelf = own;
+            if (dm > cm) t.MemSelf += dm - cm;
             t.Calls++;
         }
     }
@@ -2043,7 +3105,7 @@ public static class ModProfiler
             || n == "UpdateTasks" || n == "updateTasks" || n == "OnUpdateLive" || n == "OnEntityUpdate" || n.StartsWith("Update", StringComparison.Ordinal);
     }
 
-    static string ModOf(MethodBase m, string fallback)
+    internal static string ModOf(MethodBase m, string fallback)
     {
         try
         {
@@ -2143,7 +3205,7 @@ public static class ModProfiler
         }
     }
 
-    static bool Patchable(MethodBase m, Assembly self)
+    internal static bool Patchable(MethodBase m, Assembly self)
     {
         if (m is ConstructorInfo || m.IsAbstract || m.ContainsGenericParameters) return false;
         Type dt = m.DeclaringType;
@@ -2232,6 +3294,7 @@ public static class ModProfiler
             Log.Out(PerfFixesMod.Tag + "prof slowest single call " + maxMs.ToString("0.0") + " ms: " + t.Mod + ": " + t.Label);
         }
         if (shownSpikes == 0) Log.Out(PerfFixesMod.Tag + "prof slowest single call: none over 3 ms");
+        try { WriteMemoryReport(n); } catch (Exception e) { Log.Warning(PerfFixesMod.Tag + "prof memory: " + e.Message); }
         Log.Out(PerfFixesMod.Tag + "census: " + Census());
     }
 
