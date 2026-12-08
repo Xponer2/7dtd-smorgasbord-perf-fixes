@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<xml>
+  <Name value="SmorgasbordPerfFixes" />
+  <DisplayName value="Smorgasbord Perf Fixes" />
+  <Description value="Client side. Less lag in inventory and crafting with SCore remote crafting (container list reused for 0.5 s); the 20-minute asset cleanup freeze moved to when the ESC menu or map is open, or to a calm moment with nothing hostile near; craft from containers also counts boxes in allies' land claims; Close Quarters arm errors after a teleport caught and the arms bound anew; FNS bait AI on the host no longer rescans 14 000 blocks for every zombie several times a second; CATUI's compass check runs on the compass only; dead zombies and items that other mods kept in memory for good (weak tables do not let go on this game's Mono) are let go every 30 s; a cheap perf monitor that writes FPS, freezes and their causes to the game log ([PerfFixes] lines), with each minute's frame broken down by engine step, game update step and UI window." />
+  <Author value="Smorgasbord friends pack" />
+  <Version value="1.4.7" />
+</xml>
