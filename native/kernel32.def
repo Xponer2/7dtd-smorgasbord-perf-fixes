@@ -1,0 +1,16 @@
+LIBRARY kernel32.dll
+EXPORTS
+ CreateToolhelp32Snapshot
+ Thread32First
+ Thread32Next
+ OpenThread
+ SuspendThread
+ ResumeThread
+ CloseHandle
+ GetThreadContext
+ GetCurrentProcessId
+ GetCurrentThreadId
+ VirtualAlloc
+ VirtualFree
+ GetModuleHandleA
+ GetProcAddress

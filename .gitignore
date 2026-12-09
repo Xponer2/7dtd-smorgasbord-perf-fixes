@@ -2,3 +2,7 @@ build/
 *.dll
 *.pdb
 *.zip
+*.obj
+*.lib
+*.exp
+*.native
