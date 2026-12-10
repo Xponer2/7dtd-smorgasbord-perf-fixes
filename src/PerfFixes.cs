@@ -6,9 +6,10 @@
 //    and containers that were removed in the meantime are skipped.
 // 2. Every 20 minutes the game frees unused assets ("Unloading ... unused Assets"); with this many mods it
 //    freezes the game for ~1-1.7 s and fires when a window opens (inventory, chest). Here it is held until
-//    the ESC menu or the map is open (where the pause does not matter); 1.4.2: after a minute of waiting, a calm
-//    moment will do too (standing still or in a window for 3 s, nothing hostile within 30 m, no blood moon, with a
-//    tooltip first). Only after 30 more minutes without either does the game's own way (next window) take over.
+//    the ESC menu or the map is open (where the pause does not matter); 1.5.5: or the game window is in the background
+//    (alt-tab) for a second. 1.4.2: after waiting a while (1.5.5: 10 minutes, was 1), a calm moment will do too
+//    (standing still or in a window for 3 s, nothing hostile within 30 m, no blood moon, with a tooltip first).
+//    Only after 30 more minutes without any of these does the game's own way (next window) take over.
 // 3. Perf monitor (cheap): every minute one log line with FPS, frame times, freezes, GC, memory, entities,
 //    place; every freeze over 150 ms with its cause; time spent in known heavy UI/crafting code;
 //    windows that take over 50 ms to open. All lines start with [PerfFixes].
@@ -137,6 +138,21 @@
 // 33. (1.5.4) An entity's revenge target (the last one that hit it) was let go by the game only while it was alive: the
 //     player kept the last zombie that hit them after it was removed. Let go once destroyed, every 30 s (DeadEntityRefs).
 //     Dismember Randomizer's corpse rage search list is emptied after each search (DismemberFixes, 20).
+// 34. (1.5.5) Packwisely's settings copy to the Gears menu (every 2 s, by reflection, up to 13 ms) runs every 30 s while the
+//     ESC menu is closed (PackwiselySettingsSync). Item 2: the asset cleanup also when the game is in the background.
+//     MapPlus notes the POI the player stands in every 5 s instead of every frame (OtherMods).
+// 35. (1.5.5) The recipe list of a crafting window or workstation checks every recipe against the items on each change
+//     (perks, crafting tiers, pouches, nearby containers): 115-145 ms at once in the workbench and the deconstructor.
+//     When only the items changed (the same recipes) it is now checked over several frames, 3 ms each, and shown when
+//     done (RecipeListSlices). Opening the window, a category or a search still rebuild it at once, as before.
+// 36. (1.5.5) The mod's settings are also on a page in the game's Mods menu (Gears), kept in settings.ini
+//     (SmorgasbordPerfFixes.Gears.dll, ModSettings.xml); new settings: hotkeys, cleanup_calm (item 2's calm moment).
+// 37. (1.5.5) Item 21 also finds the entity lookups of other mods' patches on a package: Dismember Randomizer's hazmat tank
+//     prefix on NetPackageParticleEffect looked up the zombie of every particle package, so a zombie still loading was
+//     loaded on the spot (36 times in the log of 09.12, a ~100 ms frame each); that package now waits for it too.
+// 38. (1.5.5) The compass asked the player's effects whether to show the time 3 times a frame (23 MB of garbage a minute):
+//     kept for 0.25 s (CompassTimeValues). The CATUI compass and HUD bar values of 1.5.1 were never worked out again while
+//     on screen (the postfix stamped the kept value anew): fixed (OtherMods).
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -153,7 +169,7 @@ using UnityEngine.LowLevel;
 public class PerfFixesMod : IModApi
 {
     public const string Tag = "[PerfFixes] ";
-    public const string Version = "1.5.4";
+    public const string Version = "1.5.5";
     public const string HarmonyId = "smorgasbord.perffixes";
     public static Harmony H;
 
@@ -180,7 +196,10 @@ public class PerfFixesMod : IModApi
         Measure.Load(_modInstance);
         var harmony = new Harmony(HarmonyId);
         H = harmony;
-        try
+        // 1.5.5: fixes = off in settings.ini: only the measuring, the same as with the fixes, to compare the two
+        bool fx = Measure.FixesOn;
+        if (!fx) Log.Out(Tag + "fixes = off in settings.ini: NO FIX is put in, only the measuring runs (to compare with the fixes on)");
+        if (fx) try
         {
             Type utils = AccessTools.TypeByName("SCore.Features.RemoteCrafting.Scripts.RemoteCraftingUtils");
             MethodInfo target = utils == null ? null : AccessTools.Method(utils, "GetTileEntities",
@@ -196,32 +215,42 @@ public class PerfFixesMod : IModApi
             }
         }
         catch (Exception e) { Log.Warning(Tag + "container cache not installed: " + e.Message); }
-        AllyLandClaims.Install(harmony);
+        if (fx) AllyLandClaims.Install(harmony);
         Probes.Install(harmony);
         FrameParts.Install(harmony);
-        OtherMods.Install(harmony);
-        InventoryFixes.Install(harmony);
-        CharacterPreview.Install(harmony);
-        SlotRedrawLoop.Install(harmony);
-        SCoreFixes.Install(harmony);
-        EntityWait.Install(harmony);
-        ZombiePackPreload.Install();
-        RunawayListFix.Install(harmony);
-        NavClassThrottle.Install(harmony);
-        EffectTargets.Install(harmony);
-        TransformCheckOff.Install(harmony);
-        ModEvents.GameUpdate.RegisterHandler(DeadEntityRefs.OnGameUpdate);
-        ModEvents.GameUpdate.RegisterHandler(TransformCheckOff.OnGameUpdate);
-        ModEvents.GameUpdate.RegisterHandler(EffectTargets.OnGameUpdate);
+        if (fx)
+        {
+            OtherMods.Install(harmony);
+            InventoryFixes.Install(harmony);
+            CharacterPreview.Install(harmony);
+            SlotRedrawLoop.Install(harmony);
+            CompassTimeValues.Install(harmony);
+            SCoreFixes.Install(harmony);
+            EntityWait.Install(harmony);
+            ZombiePackPreload.Install();
+            RunawayListFix.Install(harmony);
+            NavClassThrottle.Install(harmony);
+            EffectTargets.Install(harmony);
+            TransformCheckOff.Install(harmony);
+            ModEvents.GameUpdate.RegisterHandler(DeadEntityRefs.OnGameUpdate);
+            ModEvents.GameUpdate.RegisterHandler(TransformCheckOff.OnGameUpdate);
+            ModEvents.GameUpdate.RegisterHandler(EffectTargets.OnGameUpdate);
+        }
         ModEvents.GameUpdate.RegisterHandler(DeadEntityCensus.OnGameUpdate);
-        ModEvents.GameUpdate.RegisterHandler(SCoreFixes.OnGameUpdate); // SCore zombie animator + Dismember fixes, first update
-        ModEvents.GameUpdate.RegisterHandler(UnloadScheduler.OnGameUpdate);
+        if (fx)
+        {
+            ModEvents.GameUpdate.RegisterHandler(SCoreFixes.OnGameUpdate); // SCore zombie animator + Dismember fixes, first update
+            ModEvents.GameUpdate.RegisterHandler(UnloadScheduler.OnGameUpdate);
+        }
         ModEvents.GameUpdate.RegisterHandler(PerfMonitor.OnGameUpdate);
         ModEvents.GameUpdate.RegisterHandler(ModProfiler.OnGameUpdate);
-        ModEvents.GameUpdate.RegisterHandler(PackwiselyThrottle.OnGameUpdate);
-        ModEvents.GameUpdate.RegisterHandler(WeakTables.OnGameUpdate);
+        if (fx)
+        {
+            ModEvents.GameUpdate.RegisterHandler(PackwiselyThrottle.OnGameUpdate);
+            ModEvents.GameUpdate.RegisterHandler(WeakTables.OnGameUpdate);
+        }
         ModEvents.GameUpdate.RegisterHandler(SlowScripts.OnGameUpdate);
-        ModEvents.GameUpdate.RegisterHandler(InventoryFixes.OnGameUpdate);
+        if (fx) ModEvents.GameUpdate.RegisterHandler(InventoryFixes.OnGameUpdate);
         ModEvents.GameUpdate.RegisterHandler(Measure.OnGameUpdate);
     }
 }
@@ -296,6 +325,19 @@ public static class Measure
     // 1.5.4: the game's TransformDebug kept (on) or taken out at start (off, the default); read at start only
     static bool gameTransformCheck;
     public static bool KeepGameTransformCheck { get { return gameTransformCheck; } }
+    // 1.5.5: the asset cleanup's fallback to a calm moment in the world (UnloadScheduler), and the hotkeys Ctrl+Shift+O / P
+    static bool calmCleanup = true, hotkeys = true, recipeSlices = true;
+    public static bool CalmCleanupOn { get { return calmCleanup; } }
+    public static bool HotkeysOn { get { return hotkeys; } }
+    public static bool RecipeSlicesOn { get { return recipeSlices; } }
+    // 1.5.5: fixes = off installs no fix at all, only the measuring, to compare the same measuring with and without them;
+    // read at start only (the fixes are put in at start)
+    static bool fixes = true, fixesAtStart = true;
+    public static bool FixesOn { get { return fixesAtStart; } }
+    // 1.5.5: the page in the in-game Mods menu (Gears, SmorgasbordPerfFixes.Gears.dll) shows these values and changes them
+    // through SetFromMenu, which writes settings.ini: the file stays the one place they are kept. MenuRefresh is set by
+    // that page; it is called when the file or a hotkey / console command changed something, to show it there too.
+    public static Action MenuRefresh;
     public static bool EngineOn { get { return all && engine; } }
     public static bool UiOn { get { return all && ui; } }
     public static bool ProbesOn { get { return all && probes; } }
@@ -317,7 +359,9 @@ public static class Measure
         HScripts = new Harmony(ScriptsId);
         try { file = mod != null && !string.IsNullOrEmpty(mod.Path) ? System.IO.Path.Combine(mod.Path, "settings.ini") : null; }
         catch (Exception) { file = null; }
-        if (file != null && System.IO.File.Exists(file) && ReadFile()) Log.Out(Tag + "settings.ini: " + Describe());
+        bool read = file != null && System.IO.File.Exists(file) && ReadFile();
+        fixesAtStart = fixes;
+        if (read) Log.Out(Tag + "settings.ini: " + Describe());
         else Log.Out(Tag + "settings.ini not found next to the DLL: all measuring on");
         SlowScripts.SetOn(ScriptsOn);
     }
@@ -325,7 +369,7 @@ public static class Measure
     // true when the file was read; the settings change only then
     static bool ReadFile()
     {
-        bool a = true, e = true, u = true, p = true, s = true, c = true, tf = true, gtc = false;
+        bool a = true, e = true, u = true, p = true, s = true, c = true, tf = true, gtc = false, cc = true, hk = true, rs = true, fx = true;
         DateTime t;
         try
         {
@@ -353,6 +397,10 @@ public static class Measure
                     case "census": c = on; break;
                     case "torch_fix": tf = on; break;
                     case "game_transform_check": gtc = on; break;
+                    case "cleanup_calm": cc = on; break;
+                    case "hotkeys": hk = on; break;
+                    case "recipe_slices": rs = on; break;
+                    case "fixes": fx = on; break;
                     default: Log.Warning(Tag + "settings.ini: unknown setting '" + k + "'"); break;
                 }
             }
@@ -360,12 +408,117 @@ public static class Measure
         catch (Exception ex) { Log.Warning(Tag + "settings.ini could not be read (" + ex.Message + ")"); return false; }
         fileTime = t;
         all = a; engine = e; ui = u; probes = p; scripts = s; census = c; torchFix = tf; gameTransformCheck = gtc;
+        calmCleanup = cc; hotkeys = hk; recipeSlices = rs; fixes = fx;
         return true;
     }
 
     public static string Describe()
     {
-        return DescribeMeasuring() + (torchFix ? "" : "; Torch light list fix off") + (gameTransformCheck ? "; the game's transform check kept" : "");
+        return DescribeMeasuring() + (torchFix ? "" : "; Torch light list fix off") + (gameTransformCheck ? "; the game's transform check kept" : "")
+            + (calmCleanup ? "" : "; asset cleanup only in the menu, on the map or in the background") + (hotkeys ? "" : "; hotkeys off") + (recipeSlices ? "" : "; recipe list rebuilt at once")
+            + (fixesAtStart ? (fixes ? "" : "; fixes = off takes effect at the next start") : "; NO FIXES (fixes = off): only the measuring runs, to compare" + (fixes ? "; on again at the next start" : ""));
+    }
+
+    // --- 1.5.5: the Mods menu page (Gears) --------------------------------------------------------------------------------
+    public static bool Get(string key)
+    {
+        switch (key)
+        {
+            case "measure": return all;
+            case "engine_timing": return engine;
+            case "ui_timing": return ui;
+            case "game_steps": return probes;
+            case "slow_scripts": return scripts;
+            case "census": return census;
+            case "torch_fix": return torchFix;
+            case "game_transform_check": return gameTransformCheck;
+            case "cleanup_calm": return calmCleanup;
+            case "hotkeys": return hotkeys;
+            case "recipe_slices": return recipeSlices;
+        }
+        return false;
+    }
+
+    static bool SetValue(string key, bool on)
+    {
+        switch (key)
+        {
+            case "measure": all = on; return true;
+            case "engine_timing": engine = on; return true;
+            case "ui_timing": ui = on; return true;
+            case "game_steps": probes = on; return true;
+            case "slow_scripts": scripts = on; return true;
+            case "census": census = on; return true;
+            case "torch_fix": torchFix = on; return true;
+            case "game_transform_check": gameTransformCheck = on; return true;
+            case "cleanup_calm": calmCleanup = on; return true;
+            case "hotkeys": hotkeys = on; return true;
+            case "recipe_slices": recipeSlices = on; return true;
+        }
+        return false;
+    }
+
+    // a change made in the Mods menu: into settings.ini (its comments kept), then in effect at once, as a saved file is
+    public static void SetFromMenu(string key, bool on)
+    {
+        try
+        {
+            if (Get(key) == on || !SetValue(key, on)) return;
+            bool written = file != null && WriteKey(key, on);
+            if (written) ReadFile();   // the file as written, and its time, so the watcher does not read it again
+            Apply();
+            Log.Out(Tag + "Mods menu: " + key + " = " + (on ? "on" : "off")
+                + (written ? "" : " (settings.ini could not be written: until the game is closed)") + "; " + Describe());
+        }
+        catch (Exception e) { Log.Warning(Tag + "Mods menu setting " + key + ": " + e.Message); }
+    }
+
+    // the value of "key = ..." in settings.ini replaced in place, or the line added at the end
+    static bool WriteKey(string key, bool on)
+    {
+        try
+        {
+            string text = System.IO.File.Exists(file) ? System.IO.File.ReadAllText(file, Encoding.UTF8) : "";
+            string[] lines = text.Split('\n');
+            string value = on ? "on" : "off";
+            bool found = false;
+            for (int i = 0; i < lines.Length && !found; i++)
+            {
+                string line = lines[i];
+                int cut = line.IndexOfAny(Comment);
+                string body = cut >= 0 ? line.Substring(0, cut) : line;
+                int eq = body.IndexOf('=');
+                if (eq <= 0 || body.Substring(0, eq).Trim().ToLowerInvariant() != key) continue;
+                int start = eq + 1;
+                while (start < body.Length && (body[start] == ' ' || body[start] == '\t')) start++;
+                int end = start;
+                while (end < body.Length && body[end] != ' ' && body[end] != '\t' && body[end] != '\r') end++;
+                lines[i] = line.Substring(0, start) + value + line.Substring(end);
+                found = true;
+            }
+            string result = string.Join("\n", lines);
+            if (!found)
+            {
+                string nl = text.Contains("\r\n") ? "\r\n" : "\n";
+                if (result.Length > 0 && !result.EndsWith("\n")) result += nl;
+                result += key + " = " + value + nl;
+            }
+            System.IO.File.WriteAllText(file, result, new UTF8Encoding(false));
+            return true;
+        }
+        catch (Exception e) { Log.Warning(Tag + "settings.ini could not be written (" + e.Message + ")"); return false; }
+    }
+
+    public static void MenuAttached(int count)
+    {
+        Log.Out(Tag + "settings page in the Mods menu (Gears): " + count + " settings, kept in settings.ini");
+    }
+
+    static void RefreshMenu()
+    {
+        Action a = MenuRefresh;
+        if (a == null) return;
+        try { a(); } catch (Exception e) { Log.Warning(Tag + "Mods menu page: " + e.Message); }
     }
 
     static string DescribeMeasuring()
@@ -426,9 +579,10 @@ public static class Measure
                     Apply();
                     Log.Out(Tag + "settings.ini saved: " + Describe());
                     ModProfiler.Tip(TipText());
+                    RefreshMenu();
                 }
             }
-            if (Input.GetKeyDown(KeyCode.O)
+            if (hotkeys && Input.GetKeyDown(KeyCode.O)
                 && (Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl))
                 && (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)))
                 Set(!AnyOn, "Ctrl+Shift+O");
@@ -445,6 +599,7 @@ public static class Measure
         string d = Describe();
         Log.Out(Tag + "measuring switched " + (on ? "on" : "off") + " with " + how + ": " + d);
         ModProfiler.Tip(TipText());
+        RefreshMenu();
         return d;
     }
 
@@ -594,7 +749,12 @@ public static class PackwiselyThrottle
     {
         if (tried) return;
         tried = true;   // first game frame: every mod is loaded by now
-        if (PerfFixesMod.H != null) { PackwiselyPreview.Install(PerfFixesMod.H); PackwiselyPouches.Install(PerfFixesMod.H); }
+        if (PerfFixesMod.H != null)
+        {
+            PackwiselyPreview.Install(PerfFixesMod.H);
+            PackwiselyPouches.Install(PerfFixesMod.H);
+            PackwiselySettingsSync.Install(PerfFixesMod.H);
+        }
         try
         {
             Type t = AccessTools.TypeByName("Packwisely.Harmony.AutoScrapCraftingQueueUpdatePatch");
@@ -625,6 +785,56 @@ public static class PackwiselyThrottle
         }
         catch (Exception) { }
         return true;
+    }
+}
+
+// 34. (1.5.5) Packwisely's Gears bridge (PackwiselyGearsBridge.OnGameUpdate) copies all of Packwisely's settings and status
+//     lines into the Gears settings menu every 2 s, all game long, through reflection (each value and status looked up by
+//     name each time): up to 13 ms at once and ~6 MB of garbage a minute in the log of 09.12 (the mod profiler). The menu
+//     shows them only with ESC open, and opening it copies them at once (the bridge resets its own timer then, every 0.25 s
+//     while open). Here, while the ESC menu stays closed, the copy runs every 30 s instead; with the menu open, and in the
+//     frame it closes, the bridge runs as before.
+public static class PackwiselySettingsSync
+{
+    const float ClosedEvery = 30f;
+    static bool menuWas;
+    static float nextClosed;
+    static int ran;
+
+    public static void Install(Harmony h)
+    {
+        try
+        {
+            Type t = AccessTools.TypeByName("Packwisely.GearsIntegration.PackwiselyGearsBridge");
+            MethodInfo m = t == null ? null : AccessTools.Method(t, "OnGameUpdate");
+            if (m == null) { Log.Out(PerfFixesMod.Tag + "Packwisely settings bridge not found, its fix is off"); return; }
+            h.Patch(m, prefix: new HarmonyMethod(AccessTools.Method(typeof(PackwiselySettingsSync), "Prefix")));
+            Log.Out(PerfFixesMod.Tag + "Packwisely settings copy to the Gears menu: every 30 s while the ESC menu is closed (was 2 s)");
+        }
+        catch (Exception e) { Log.Warning(PerfFixesMod.Tag + "Packwisely settings fix not installed: " + e.Message); }
+    }
+
+    public static bool Prefix()
+    {
+        try
+        {
+            bool open = XUi.InGameMenuOpen;
+            if (open || menuWas) { menuWas = open; return true; }   // menu open, or the frame it closed: as before
+            float now = Time.realtimeSinceStartup;
+            if (now < nextClosed && nextClosed - now <= ClosedEvery) return false;
+            nextClosed = now + ClosedEvery;
+            ran++;
+        }
+        catch (Exception) { }
+        return true;
+    }
+
+    public static string MinuteText()
+    {
+        if (ran == 0) return "";
+        string s = "Packwisely settings copies with the menu closed " + ran + " (every 30 s, was 2 s)";
+        ran = 0;
+        return s;
     }
 }
 
@@ -689,6 +899,89 @@ public static class SlotRedrawLoop
         if (skipped + kept == 0) return "";
         string s = "item slots with an item redrawn " + kept + "x on the 4-a-second timer instead of every frame (loop stopped " + skipped + "x)";
         skipped = kept = 0;
+        return s;
+    }
+}
+
+// 38. (1.5.5) The compass's "show the time" values (showtime, showtimecompass, showtimenocompass) ask the player's effects
+//     for NoTimeDisplay (EffectManager.GetValue over all buffs, items, perks and challenges) each time: the compass refreshes
+//     its values on every frame, and CATUI's day and time boxes use showtimecompass twice. In the 1.5.5 test that alone made
+//     23 of the compass's 26 MB of garbage a minute (the new compass line's breakdown). That one effect value is kept for
+//     0.25 s per player now; the sandbox's day time option and the compass switch are read every time, as before. Done in
+//     the game's method itself (its call to GetValue is swapped), so every mod's patch on the compass values still runs.
+public static class CompassTimeValues
+{
+    const string Tag = PerfFixesMod.Tag;
+    const float Keep = 0.25f;
+    static EntityAlive keptFor;
+    static float keptAt = -1f, keptBase, kept;
+    static int replaced, hits, worked;
+
+    public static void Install(Harmony h)
+    {
+        try
+        {
+            MethodInfo m = AccessTools.Method(typeof(XUiC_CompassWindow), "GetBindingValueInternal");
+            if (m == null || Original() == null) { Log.Out(Tag + "compass time values not found, that fix is off"); return; }
+            h.Patch(m, transpiler: new HarmonyMethod(AccessTools.Method(typeof(CompassTimeValues), "Transpiler")));
+            if (replaced == 0) Log.Out(Tag + "compass time values: the effect lookup is not in the method any more, that fix is off");
+            else Log.Out(Tag + "compass: whether the time is shown (the player's effects) worked out 4 times a second, not "
+                + replaced + " times a frame");
+        }
+        catch (Exception e) { Log.Warning(Tag + "compass time fix not installed: " + e.Message); }
+    }
+
+    static MethodInfo Original()
+    {
+        return AccessTools.Method(typeof(EffectManager), "GetValue", new Type[] { typeof(PassiveEffects), typeof(ItemValue),
+            typeof(float), typeof(EntityAlive), typeof(Recipe), typeof(FastTags<TagGroup.Global>), typeof(bool), typeof(bool),
+            typeof(bool), typeof(bool), typeof(bool), typeof(int), typeof(bool), typeof(bool) });
+    }
+
+    public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> code)
+    {
+        MethodInfo from = Original(), to = AccessTools.Method(typeof(CompassTimeValues), "GetValue");
+        int n = 0;
+        foreach (CodeInstruction ci in code)
+        {
+            if (from != null && to != null && ci.Calls(from)) { ci.opcode = OpCodes.Call; ci.operand = to; n++; }
+            yield return ci;
+        }
+        replaced = n;
+    }
+
+    // the same parameters as EffectManager.GetValue: only the NoTimeDisplay lookup on a player, with nothing else given, is kept
+    public static float GetValue(PassiveEffects _passiveEffect, ItemValue _originalItemValue, float _originalValue, EntityAlive _entity,
+        Recipe _recipe, FastTags<TagGroup.Global> tags, bool calcEquipment, bool calcHoldingItem, bool calcProgression, bool calcBuffs,
+        bool calcChallenges, int craftingTier, bool useMods, bool _useDurability)
+    {
+        bool keepable = _passiveEffect == PassiveEffects.NoTimeDisplay && _entity != null && _originalItemValue == null
+            && _recipe == null && calcEquipment && calcHoldingItem && calcProgression && calcBuffs && calcChallenges
+            && craftingTier == 1 && useMods && !_useDurability;
+        float now = Time.unscaledTime;
+        if (keepable && ReferenceEquals(_entity, keptFor) && _originalValue == keptBase && now >= keptAt && now - keptAt < Keep)
+        {
+            hits++;
+            return kept;
+        }
+        float v = EffectManager.GetValue(_passiveEffect, _originalItemValue, _originalValue, _entity, _recipe, tags, calcEquipment,
+            calcHoldingItem, calcProgression, calcBuffs, calcChallenges, craftingTier, useMods, _useDurability);
+        if (keepable)
+        {
+            keptFor = _entity;
+            keptBase = _originalValue;
+            keptAt = now;
+            kept = v;
+            worked++;
+        }
+        return v;
+    }
+
+    public static string MinuteText()
+    {
+        if (hits + worked == 0) return "";
+        string s = "compass time shown: the player's effects asked " + worked + "x, kept " + hits + "x";
+        hits = worked = 0;
         return s;
     }
 }
@@ -1135,6 +1428,31 @@ public static class EntityWait
         Count(forcedBy, by);
     }
 
+    static readonly List<string> viaMod = new List<string>();
+
+    // console "perffix waits": every kind of network package is read now (in a game only when one comes while an entity
+    // is loading, so a single player game never does); each one that waits is written to the log as it would be
+    public static string ListAll()
+    {
+        int kinds = 0, waiting = 0;
+        foreach (Assembly a in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (a.IsDynamic) continue;
+            Type[] ts;
+            try { ts = a.GetTypes(); } catch (ReflectionTypeLoadException e) { ts = e.Types; } catch (Exception) { continue; }
+            if (ts == null) continue;
+            foreach (Type t in ts)
+            {
+                if (t == null || t.IsAbstract || t.IsGenericTypeDefinition || !typeof(NetPackage).IsAssignableFrom(t)) continue;
+                kinds++;
+                if (IdsOf(t).Length > 0) waiting++;
+            }
+        }
+        return waiting + " of " + kinds + " kinds of network package wait for an entity that is still loading"
+            + (viaMod.Count > 0 ? "; found in a mod's patch: " + string.Join(", ", viaMod.ToArray()) : "; none through a mod's patch")
+            + " (the fields of each are in the log)";
+    }
+
     static Func<NetPackage, int>[] IdsOf(Type t)
     {
         Func<NetPackage, int>[] r;
@@ -1151,13 +1469,33 @@ public static class EntityWait
             }
             var fields = new List<FieldInfo>();
             MethodInfo pp = AccessTools.Method(t, "ProcessPackage", new Type[] { typeof(World), typeof(GameManager) });
-            Scan(pp, t, fields, 0);
+            Scan(pp, t, fields, 0, false);
+            // (1.5.5) other mods' prefixes and postfixes on it look entities up too, also through their own helpers that get
+            // the package: Dismember Randomizer's hazmat tank prefix on NetPackageParticleEffect looks up the zombie of every
+            // particle package, and a zombie still loading was loaded on the spot (36 times in the log of 09.12, ~100 ms each)
+            int own = fields.Count;
+            string by = null;
+            Patches pi = pp != null ? Harmony.GetPatchInfo(pp) : null;
+            if (pi != null)
+            {
+                var patches = new List<Patch>(pi.Prefixes);
+                patches.AddRange(pi.Postfixes);
+                foreach (Patch p in patches)
+                {
+                    if (PerfFixesMod.Ours(p.owner) || p.PatchMethod == null) continue;
+                    int before = fields.Count;
+                    Scan(p.PatchMethod, t, fields, 1, true);
+                    if (fields.Count > before && by == null) by = p.PatchMethod.DeclaringType != null ? p.PatchMethod.DeclaringType.Name : p.owner;
+                }
+            }
             if (fields.Count > 0)
             {
                 r = new Func<NetPackage, int>[fields.Count];
                 var names = new StringBuilder();
                 for (int i = 0; i < fields.Count; i++) { r[i] = Getter(fields[i]); names.Append(i > 0 ? ", " : "").Append(fields[i].Name); }
-                Log.Out(Tag + "entity wait: " + t.Name + " waits while " + names + " is loading");
+                Log.Out(Tag + "entity wait: " + t.Name + " waits while " + names + " is loading"
+                    + (fields.Count > own ? " (looked up in " + by + ", a mod's patch on it)" : ""));
+                if (fields.Count > own) viaMod.Add(t.Name + " (" + by + ")");
             }
         }
         catch (Exception e) { Log.Warning(Tag + "entity wait: could not read " + t.Name + ", it is processed as before: " + e.Message); r = none; }
@@ -1165,8 +1503,9 @@ public static class EntityWait
         return r;
     }
 
-    // int fields of the package passed to World.GetEntity, directly or through a local; base ProcessPackage calls are followed
-    static void Scan(MethodInfo m, Type t, List<FieldInfo> fields, int depth)
+    // int fields of the package passed to World.GetEntity, directly or through a local; base ProcessPackage calls are followed,
+    // and in a mod's patch (helpers) also the mod's own methods that get the package
+    static void Scan(MethodInfo m, Type t, List<FieldInfo> fields, int depth, bool helpers)
     {
         if (m == null || m.IsAbstract || depth > 3 || m.GetMethodBody() == null) return;
         List<CodeInstruction> code = PatchProcessor.GetOriginalInstructions(m);
@@ -1177,7 +1516,12 @@ public static class EntityWait
             MethodInfo bm = c.opcode == OpCodes.Call ? c.operand as MethodInfo : null;
             if (bm != null && bm != m && bm.Name == "ProcessPackage" && bm.DeclaringType != null && bm.DeclaringType.IsAssignableFrom(t))
             {
-                Scan(bm, t, fields, depth + 1);
+                Scan(bm, t, fields, depth + 1, helpers);
+                continue;
+            }
+            if (helpers && bm != null && bm != m && TakesPackage(bm, t))
+            {
+                Scan(bm, t, fields, depth + 1, true);
                 continue;
             }
             FieldInfo f = c.opcode == OpCodes.Ldfld ? c.operand as FieldInfo : null;
@@ -1193,6 +1537,18 @@ public static class EntityWait
                 if (l >= 0 && inLocal.TryGetValue(l, out lf) && !fields.Contains(lf)) fields.Add(lf);
             }
         }
+    }
+
+    // a mod's own method that gets the package as a parameter (the game's methods are left as before)
+    static bool TakesPackage(MethodInfo mi, Type t)
+    {
+        if (mi.DeclaringType == null || mi.DeclaringType.Assembly == typeof(NetPackage).Assembly) return false;
+        foreach (ParameterInfo p in mi.GetParameters())
+        {
+            Type pt = p.ParameterType;
+            if (pt != typeof(object) && typeof(NetPackage).IsAssignableFrom(pt) && pt.IsAssignableFrom(t)) return true;
+        }
+        return false;
     }
 
     static bool IsLookup(CodeInstruction c)
@@ -1223,7 +1579,7 @@ public static class EntityWait
             if (o == OpCodes.Ldloc_3) return 3;
             if (o != OpCodes.Ldloc_S && o != OpCodes.Ldloc) return -1;
         }
-        LocalBuilder lb = c.operand as LocalBuilder;
+        LocalVariableInfo lb = c.operand as LocalVariableInfo;   // LocalBuilder too
         if (lb != null) return lb.LocalIndex;
         if (c.operand is byte) return (byte)c.operand;
         if (c.operand is short) return (short)c.operand;
@@ -3503,6 +3859,8 @@ public static class PackwiselyPreview
         Skipped = Ran = 0;
         string p = PackwiselyPouches.MinuteText();
         if (p.Length > 0) s = s.Length > 0 ? s + "; " + p : p;
+        string g = PackwiselySettingsSync.MinuteText();
+        if (g.Length > 0) s = s.Length > 0 ? s + "; " + g : g;
         return s;
     }
 }
@@ -3611,6 +3969,151 @@ public static class PackwiselyPouches
 //    gets the steps that took the most time per frame, the UI windows that took the most, the renderer's counters (draw
 //    calls, triangles, shadow casters) and, where the driver reports it, the GPU's own time. For every frame over 50 ms
 //    (a sharp FPS drop) the step that took most of it is counted, and a freeze line names it. Nothing in the game changes.
+// 1.5.5: what inside the compass makes its garbage (40 - 100 MB a minute in the multiplayer log of 09.12, 0 - 7 MB in a
+// single player world): its markers, the map objects, its own values (bindings) and its parts' updates, once a minute when
+// it made 1 MB or took 0.1 ms a frame. Part of the UI measuring (off with it).
+public static class CompassParts
+{
+    static long t0, m0, ts, ms, allT, allM, navT, navM, mapT, mapM, bindT, bindM, navSeen, mapSeen, vm;
+    static bool inBind;
+    static readonly Dictionary<string, long> byValue = new Dictionary<string, long>();
+    static int calls, depth;
+
+    public static void Install()
+    {
+        try
+        {
+            Type cw = typeof(XUiC_CompassWindow);
+            MethodInfo upd = AccessTools.Method(cw, "Update", new Type[] { typeof(float) });
+            MethodInfo nav = AccessTools.Method(cw, "updateNavObjects");
+            MethodInfo map = AccessTools.Method(cw, "updateMarkers");
+            MethodInfo rb = AccessTools.Method(typeof(XUiController), "RefreshBindings", Type.EmptyTypes);
+            if (upd == null || upd.DeclaringType != cw || nav == null || map == null || rb == null)
+            {
+                Log.Out(PerfFixesMod.Tag + "compass inside: its methods not found, not measured");
+                return;
+            }
+            Measure.Add(upd, true, Hm("UpdatePre"), Hm("UpdatePost"), null);
+            Measure.Add(nav, true, Hm("StepPre"), Hm("NavPost"), null);
+            Measure.Add(map, true, Hm("StepPre"), Hm("MapPost"), null);
+            Measure.Add(rb, true, Hm("BindPre"), Hm("BindPost"), null);
+            MethodInfo rv = AccessTools.Method(typeof(BindingInfo), "RefreshValue", Type.EmptyTypes);
+            if (rv != null) Measure.Add(rv, true, Hm("ValuePre"), Hm("ValuePost"), null);
+        }
+        catch (Exception e) { Log.Warning(PerfFixesMod.Tag + "compass inside not measured: " + e.Message); }
+    }
+
+    static HarmonyMethod Hm(string n) { return new HarmonyMethod(AccessTools.Method(typeof(CompassParts), n)); }
+
+    public static void UpdatePre()
+    {
+        if (++depth != 1) return;
+        t0 = Stopwatch.GetTimestamp();
+        m0 = Alloc.Now();
+    }
+
+    public static void UpdatePost()
+    {
+        if (depth == 1)
+        {
+            allT += Stopwatch.GetTimestamp() - t0;
+            long d = Alloc.Since(m0);
+            if (d > 0) allM += d;
+            calls++;
+        }
+        if (depth > 0) depth--;
+    }
+
+    public static void StepPre()
+    {
+        if (depth != 1) return;
+        ts = Stopwatch.GetTimestamp();
+        ms = Alloc.Now();
+    }
+
+    public static void NavPost()
+    {
+        if (depth != 1) return;
+        navT += Stopwatch.GetTimestamp() - ts;
+        long d = Alloc.Since(ms);
+        if (d > 0) navM += d;
+        if (NavObjectManager.HasInstance) navSeen += NavObjectManager.instance.NavObjectList.Count;
+    }
+
+    public static void MapPost(List<MapObject> _mapObjectList)
+    {
+        if (depth != 1) return;
+        mapT += Stopwatch.GetTimestamp() - ts;
+        long d = Alloc.Since(ms);
+        if (d > 0) mapM += d;
+        if (_mapObjectList != null) mapSeen += _mapObjectList.Count;
+    }
+
+    public static void BindPre(XUiController __instance)
+    {
+        if (depth != 1 || !(__instance is XUiC_CompassWindow)) return;
+        ts = Stopwatch.GetTimestamp();
+        ms = Alloc.Now();
+        inBind = true;
+    }
+
+    // each of the compass's own values (bindings) while it refreshes them: which one makes the garbage
+    public static void ValuePre()
+    {
+        if (inBind) vm = Alloc.Now();
+    }
+
+    public static void ValuePost(BindingInfo __instance)
+    {
+        if (!inBind || __instance == null) return;
+        long d = Alloc.Since(vm);
+        if (d <= 0) return;
+        string key = (__instance.sourceText ?? "?") + " -> " + (__instance.attributeName ?? "?");
+        long v;
+        byValue.TryGetValue(key, out v);
+        byValue[key] = v + d;
+    }
+
+    public static void BindPost(XUiController __instance)
+    {
+        if (depth != 1 || !(__instance is XUiC_CompassWindow)) return;
+        inBind = false;
+        bindT += Stopwatch.GetTimestamp() - ts;
+        long d = Alloc.Since(ms);
+        if (d > 0) bindM += d;
+    }
+
+    public static void Write(double tick, int frames)
+    {
+        try
+        {
+            if (calls == 0 || frames <= 0 || (allM < 1024 * 1024 && allT * tick / frames < 0.1)) return;
+            var sb = new StringBuilder(PerfFixesMod.Tag);
+            sb.Append("compass inside, MB this minute (ms/frame): all ").Append(Alloc.Mb(allM)).Append(" (").Append(Ms(allT, tick, frames))
+              .Append("); markers ").Append(Alloc.Mb(navM)).Append(" (").Append(Ms(navT, tick, frames)).Append(", ").Append(navSeen / calls).Append(" in the list)")
+              .Append("; map objects ").Append(Alloc.Mb(mapM)).Append(" (").Append(Ms(mapT, tick, frames)).Append(", ").Append(mapSeen / calls).Append(" a frame)")
+              .Append("; its values ").Append(Alloc.Mb(bindM)).Append(" (").Append(Ms(bindT, tick, frames))
+              .Append("); its parts ").Append(Alloc.Mb(Math.Max(0, allM - navM - mapM - bindM))).Append(" (").Append(Ms(Math.Max(0, allT - navT - mapT - bindT), tick, frames)).Append(')');
+            if (byValue.Count > 0)
+            {
+                var vl = new List<KeyValuePair<string, long>>(byValue);
+                vl.Sort((a, b) => b.Value.CompareTo(a.Value));
+                sb.Append(" | values making most of it:");
+                for (int i = 0; i < vl.Count && i < 6; i++) sb.Append(i == 0 ? " " : "; ").Append(vl[i].Key).Append(' ').Append(Alloc.Mb(vl[i].Value));
+            }
+            Log.Out(sb.ToString());
+        }
+        finally
+        {
+            byValue.Clear();
+            allT = allM = navT = navM = mapT = mapM = bindT = bindM = navSeen = mapSeen = 0;
+            calls = 0;
+        }
+    }
+
+    static string Ms(long ticks, double tick, int frames) { return (ticks * tick / frames).ToString("0.00"); }
+}
+
 public static class FrameParts
 {
     public class Stamp { }
@@ -3707,6 +4210,7 @@ public static class FrameParts
             }
         }
         catch (Exception e) { Log.Warning(PerfFixesMod.Tag + "UI time inside groups not installed: " + e.Message); }
+        CompassParts.Install();
     }
 
     static PlayerLoopSystem Marker(int k)
@@ -4020,6 +4524,7 @@ public static class FrameParts
             if (ub.Length > 0) Log.Out(PerfFixesMod.Tag + "UI windows ms/frame: " + ub);
             try { WriteInside(ul, tick, f); } catch (Exception e) { Log.Warning(PerfFixesMod.Tag + "UI inside groups: " + e.Message); }
         }
+        try { CompassParts.Write(tick, f); } catch (Exception e) { Log.Warning(PerfFixesMod.Tag + "compass inside: " + e.Message); }
         Clear();
     }
 
@@ -4075,6 +4580,7 @@ public static class OtherMods
     {
         InstallArms(harmony);
         InstallBait(harmony);
+        InstallMapPlusVisits(harmony);
         InstallBestiary(harmony);
         InstallQuietCommands(harmony);
         InstallGuitar(harmony);
@@ -4132,21 +4638,26 @@ public static class OtherMods
 
     // __0 = the binding's value, __1 = its name, __2 = the binding's result (CATUI's own "__result"); __result = what CATUI's
     // prefix returns (false: it answered, the game's method is skipped)
-    public static bool CompassPrefix(ref string __0, string __1, ref bool __2, ref bool __result)
+    // 1.5.5: a postfix runs also when the prefix skipped the method: a value given from here (__state) is not kept again.
+    // Before, every such call set its time anew, so a value asked for every frame was never worked out again (the CATUI
+    // compass kept the weather, storm, blood moon and world time of the moment it was first asked).
+    public static bool CompassPrefix(ref string __0, string __1, ref bool __2, ref bool __result, out bool __state)
     {
+        __state = false;
         if (!Keepable(__1)) return true;
         Kept k;
         if (!compassKept.TryGetValue(__1, out k) || Time.unscaledTime - k.At >= CompassKeep) return true;
         __0 = k.Value;
         __2 = true;
         __result = false;
+        __state = true;
         compassHits++;
         return false;
     }
 
-    public static void CompassPostfix(ref string __0, string __1, ref bool __2, bool __result)
+    public static void CompassPostfix(ref string __0, string __1, ref bool __2, bool __result, bool __state)
     {
-        if (__result || !__2 || !Keepable(__1)) return;
+        if (__state || __result || !__2 || !Keepable(__1)) return;
         Kept k;
         if (!compassKept.TryGetValue(__1, out k)) { k = new Kept(); compassKept[__1] = k; }
         k.Value = __0;
@@ -4197,8 +4708,10 @@ public static class OtherMods
 
     // __0 = the binding's name, __1 = its value, __2 = the binding's result (CATUI's own "__result"), __3 = the bar;
     // __result = what CATUI's prefix returns (false: it answered, the game's method is skipped)
-    public static bool HudPrefix(string __0, ref string __1, ref bool __2, XUiController __3, ref bool __result)
+    // 1.5.5: as on the compass above (__state): before, a bar's stages, kills, ping, armor and speed were not worked out again
+    public static bool HudPrefix(string __0, ref string __1, ref bool __2, XUiController __3, ref bool __result, out bool __state)
     {
+        __state = false;
         if (__3 == null || !HudKeepable(__0)) return true;
         Dictionary<string, Kept> d;
         Kept k;
@@ -4206,13 +4719,14 @@ public static class OtherMods
         __1 = k.Value;
         __2 = true;
         __result = false;
+        __state = true;
         hudHits++;
         return false;
     }
 
-    public static void HudPostfix(string __0, ref string __1, ref bool __2, XUiController __3, bool __result)
+    public static void HudPostfix(string __0, ref string __1, ref bool __2, XUiController __3, bool __result, bool __state)
     {
-        if (__result || !__2 || __3 == null || !HudKeepable(__0)) return;
+        if (__state || __result || !__2 || __3 == null || !HudKeepable(__0)) return;
         Dictionary<string, Kept> d;
         if (!hudKept.TryGetValue(__3, out d)) { d = new Dictionary<string, Kept>(); hudKept[__3] = d; }
         Kept k;
@@ -4636,6 +5150,12 @@ public static class OtherMods
             sb.Append("FNS bait AI ").Append(baitScans).Append(" food scans, ").Append(baitSkipped)
               .Append(" skipped (found nothing there a moment ago)");
         }
+        if (mapPlusSkipped > 0)
+        {
+            if (sb.Length > 0) sb.Append("; ");
+            sb.Append("MapPlus POI checks skipped ").Append(mapPlusSkipped);
+            mapPlusSkipped = 0;
+        }
         if (bestiarySaves > 0)
         {
             if (sb.Length > 0) sb.Append("; ");
@@ -4676,6 +5196,8 @@ public static class OtherMods
         if (cp.Length > 0) { if (sb.Length > 0) sb.Append("; "); sb.Append(cp); }
         string sr = SlotRedrawLoop.MinuteText();
         if (sr.Length > 0) { if (sb.Length > 0) sb.Append("; "); sb.Append(sr); }
+        string ct = CompassTimeValues.MinuteText();
+        if (ct.Length > 0) { if (sb.Length > 0) sb.Append("; "); sb.Append(ct); }
         string sc = SCoreFixes.MinuteText();
         if (sc.Length > 0) { if (sb.Length > 0) sb.Append("; "); sb.Append(sc); }
         string dr = DismemberFixes.MinuteText();
@@ -4928,6 +5450,41 @@ public static class OtherMods
         catch (Exception) { }
     }
 
+    // --- AGF MapPlus (Patch_XUiC_Location_Update.Postfix -> MapPlusVisits.RecordIfEntered), 1.5.5 -------------------------
+    // Every frame while the player stands in a POI, MapPlus builds the POI's key and the player's id (new strings) to add the
+    // visit to its list, which holds it after the first frame: ~1 KB of garbage and 0.1 ms a frame while looting a city
+    // (the mod profiler, 09.12). The same POI is let through again only after 5 s; a visit held back because the player's
+    // id was not known yet is retried then, a new POI at once.
+    static PrefabInstance mapPlusLast;
+    static float mapPlusAt;
+    static int mapPlusSkipped;
+
+    static void InstallMapPlusVisits(Harmony harmony)
+    {
+        try
+        {
+            Type t = AccessTools.TypeByName("MapPlus.MapPlusVisits");
+            MethodInfo m = t == null ? null : AccessTools.Method(t, "RecordIfEntered", new Type[] { typeof(PrefabInstance) });
+            if (m == null) { Log.Out(Tag + "MapPlus visit check not found, its fix is off"); return; }
+            harmony.Patch(m, new HarmonyMethod(AccessTools.Method(typeof(OtherMods), "MapPlusVisitPrefix")));
+            Log.Out(Tag + "MapPlus: the POI you stand in is noted every 5 s instead of every frame");
+        }
+        catch (Exception e) { Log.Warning(Tag + "MapPlus visit fix not installed: " + e.Message); }
+    }
+
+    public static bool MapPlusVisitPrefix(PrefabInstance prefabInstance)
+    {
+        float now = Time.realtimeSinceStartup;
+        if (prefabInstance != null && ReferenceEquals(prefabInstance, mapPlusLast) && now >= mapPlusAt && now - mapPlusAt < 5f)
+        {
+            mapPlusSkipped++;
+            return false;
+        }
+        mapPlusLast = prefabInstance;
+        mapPlusAt = now;
+        return true;
+    }
+
     // --- CATUI (XUiC_CompassWindowPatch.UpdatePostfix) ------------------------------------------------------------------
     // A postfix on XUiController.Update, the update of every UI part (~14 000 a frame), that only acts when the part is
     // the compass (marks it for a refresh during a blood moon). The same method is put on the compass's own Update and
@@ -5030,6 +5587,7 @@ public static class InventoryFixes
         InstallLeakFix(harmony);
         InstallDispatch(harmony);
         InstallRecipeHold(harmony);
+        RecipeListSlices.Install(harmony);
         InstallQuietSlots(harmony);
         InstallInfoWindowCache(harmony);
     }
@@ -5589,7 +6147,240 @@ public static class InventoryFixes
         backpackChanges = toolbeltChanges = leaksRemoved = holds = 0;
         quietSkipped = infoCached = gridCached = 0;
         changeTicks = currencyTicks = 0;
+        string slices = RecipeListSlices.MinuteText();
+        if (slices.Length > 0) { if (sb.Length > 0) sb.Append("; "); sb.Append(slices); }
         return sb.ToString();
+    }
+}
+
+// 35. (1.5.5) The recipe list (crafting window, workbench, deconstructor, ...) checks every recipe against the items each time
+//     they change: unlocked? craftable at any crafting tier (perks, books, pouches, fluids, SCore's nearby containers)? In the
+//     log of 09.12 that took 115-145 ms at once in the workbench and the deconstructor, on every change of the backpack.
+//     When only the items changed (the list has the same recipes as at its last rebuild) the check now runs over several
+//     frames, 3 ms each, through the game's own BuildRecipeInfosList (so every mod's patch on it still applies), and the
+//     list is sorted and shown once all are checked, a few tenths of a second later. Changes in between start one more pass
+//     when this one is done. Opening the window, a category, a search or a quest still rebuild it at once, and so does a
+//     list whose whole rebuild took under 8 ms.
+public static class RecipeListSlices
+{
+    const string Tag = PerfFixesMod.Tag;
+    const double BudgetMs = 3.0, SliceFromMs = 8.0;
+    static readonly double TickMs = 1000.0 / Stopwatch.Frequency;
+    static bool on = true;
+    static XUiC_RecipeList owner;                 // the list being checked in slices
+    static readonly List<Recipe> todo = new List<Recipe>(), chunk = new List<Recipe>();
+    static readonly List<ItemStack> items = new List<ItemStack>(), pass = new List<ItemStack>();
+    static readonly List<XUiC_RecipeList.RecipeInfo> done = new List<XUiC_RecipeList.RecipeInfo>(),
+        shown = new List<XUiC_RecipeList.RecipeInfo>();
+    static int next, per = 16;
+    static bool again;
+    static long passStart;
+    // the last whole rebuild of a list: its recipes in their order, and how long it took
+    static XUiC_RecipeList built;
+    static Recipe[] builtSet = new Recipe[0];
+    static int builtCount;
+    static double builtMs;
+    static XUiC_RecipeList openedNow;             // just opened: rebuilt at once, as before
+    static int passes, frames;
+    static double passMsMax, stepMsMax;
+
+    public static void Install(Harmony h)
+    {
+        try
+        {
+            MethodInfo upd = AccessTools.Method(typeof(XUiC_RecipeList), "Update", new Type[] { typeof(float) });
+            MethodInfo open = AccessTools.Method(typeof(XUiC_RecipeList), "OnOpen");
+            MethodInfo close = AccessTools.Method(typeof(XUiC_RecipeList), "OnClose");
+            if (upd == null || open == null || close == null || upd.DeclaringType != typeof(XUiC_RecipeList)
+                || AccessTools.Method(typeof(XUiC_RecipeList), "BuildRecipeInfosList") == null)
+            {
+                Log.Out(Tag + "recipe list methods not found, its slices are off");
+                return;
+            }
+            // after the other mods' prefixes (REMS takes its trap recipes out of the list there), timed closest to the game
+            var pre = new HarmonyMethod(AccessTools.Method(typeof(RecipeListSlices), "Prefix")) { priority = Priority.Last };
+            var post = new HarmonyMethod(AccessTools.Method(typeof(RecipeListSlices), "Postfix")) { priority = Priority.First };
+            h.Patch(upd, pre, post);
+            h.Patch(open, null, new HarmonyMethod(AccessTools.Method(typeof(RecipeListSlices), "Opened")));
+            h.Patch(close, null, new HarmonyMethod(AccessTools.Method(typeof(RecipeListSlices), "Closed")));
+            Log.Out(Tag + "recipe list: when only the items changed it is checked over several frames (3 ms each), not at once");
+        }
+        catch (Exception e) { Log.Warning(Tag + "recipe list slices not installed: " + e.Message); }
+    }
+
+    public static void Opened(XUiC_RecipeList __instance)
+    {
+        if (ReferenceEquals(owner, __instance)) Drop();
+        openedNow = __instance;
+    }
+
+    public static void Closed(XUiC_RecipeList __instance)
+    {
+        if (ReferenceEquals(owner, __instance)) Drop();
+        if (ReferenceEquals(openedNow, __instance)) openedNow = null;
+    }
+
+    public static void Prefix(XUiC_RecipeList __instance, out long __state)
+    {
+        __state = 0;
+        if (!on) return;
+        if (!Measure.RecipeSlicesOn) { if (ReferenceEquals(owner, __instance)) { Drop(); __instance.resortRecipes = true; __instance.IsDirty = true; } }
+        try
+        {
+            if (__instance.IsDirty && __instance.resortRecipes && __instance.xui.PlayerInventory != null)
+            {
+                bool slice = Measure.RecipeSlicesOn && !ReferenceEquals(openedNow, __instance) && builtMs >= SliceFromMs && SameAsBuilt(__instance)
+                    && (owner == null || ReferenceEquals(owner, __instance));
+                if (!slice)
+                {
+                    // the game's own rebuild, at once; timed, and its recipes kept for the next change
+                    if (ReferenceEquals(owner, __instance)) Drop();
+                    openedNow = null;
+                    __state = Stopwatch.GetTimestamp();
+                    return;
+                }
+                __instance.resortRecipes = false;   // the game's update now only redraws the page, with the list as it is
+                if (owner == null) Start(__instance);
+                else again = true;
+            }
+            if (ReferenceEquals(owner, __instance)) Step(__instance);
+        }
+        catch (Exception e)
+        {
+            on = false;
+            Log.Warning(Tag + "recipe list slices off: " + e.Message);
+            Drop();
+            __instance.resortRecipes = true;
+            __instance.IsDirty = true;
+        }
+    }
+
+    public static void Postfix(XUiC_RecipeList __instance, long __state)
+    {
+        if (__state == 0 || __instance.resortRecipes) return;
+        builtMs = (Stopwatch.GetTimestamp() - __state) * TickMs;
+        Remember(__instance);
+    }
+
+    static void Remember(XUiC_RecipeList l)
+    {
+        List<Recipe> r = l.recipes;
+        int n = r.Count;
+        if (builtSet.Length < n) builtSet = new Recipe[n + 64];
+        for (int i = 0; i < n; i++) builtSet[i] = r[i];
+        for (int i = n; i < builtCount; i++) builtSet[i] = null;
+        builtCount = n;
+        built = l;
+    }
+
+    static bool SameAsBuilt(XUiC_RecipeList l)
+    {
+        if (!ReferenceEquals(built, l)) return false;
+        List<Recipe> r = l.recipes;
+        if (r == null || r.Count != builtCount) return false;
+        for (int i = 0; i < builtCount; i++) if (!ReferenceEquals(r[i], builtSet[i])) return false;
+        return true;
+    }
+
+    // the items as the game's update takes them: backpack and toolbelt, or a workstation's input slots
+    static void Start(XUiC_RecipeList l)
+    {
+        owner = l;
+        again = false;
+        next = 0;
+        done.Clear();
+        passStart = Stopwatch.GetTimestamp();
+        passes++;
+        l.FindShowingWindow();
+        items.Clear();
+        items.AddRange(l.xui.PlayerInventory.GetBackpackItemStacks());
+        items.AddRange(l.xui.PlayerInventory.GetToolbeltItemStacks());
+        XUiC_WorkstationInputGrid grid = l.windowGroup.Controller.GetChildByType<XUiC_WorkstationInputGrid>();
+        if (grid != null && (!XUiM_Recipes.DisableSmelter || !(grid is XUiC_WorkstationMaterialInputGrid)))
+        {
+            items.Clear();
+            items.AddRange(grid.GetSlots());
+        }
+        todo.Clear();
+        todo.AddRange(l.recipes);
+    }
+
+    static void Step(XUiC_RecipeList l)
+    {
+        long t0 = Stopwatch.GetTimestamp();
+        long budget = (long)(BudgetMs / TickMs);
+        List<Recipe> keep = l.recipes;
+        shown.Clear();
+        shown.AddRange(l.recipeInfos);
+        try
+        {
+            while (next < todo.Count)
+            {
+                int n = Math.Min(per, todo.Count - next);
+                chunk.Clear();
+                for (int i = 0; i < n; i++) chunk.Add(todo[next + i]);
+                pass.Clear();
+                pass.AddRange(items);   // a fresh copy each time: SCore adds the nearby containers' items to it
+                long c0 = Stopwatch.GetTimestamp();
+                l.recipes = chunk;
+                l.BuildRecipeInfosList(pass);
+                l.recipes = keep;
+                long c = Stopwatch.GetTimestamp() - c0;
+                done.AddRange(l.recipeInfos);
+                next += n;
+                double each = c * TickMs / n;
+                per = Math.Max(4, Math.Min(512, (int)(BudgetMs * 0.4 / Math.Max(each, 0.001))));
+                // no next slice that would end past the budget (one slice is about 0.4 of it)
+                if (Stopwatch.GetTimestamp() - t0 + (long)(per * each / TickMs) > budget) break;
+            }
+        }
+        finally
+        {
+            l.recipes = keep;
+            l.recipeInfos.Clear();
+            l.recipeInfos.AddRange(shown);
+            shown.Clear();
+            pass.Clear();
+        }
+        frames++;
+        double ms = (Stopwatch.GetTimestamp() - t0) * TickMs;
+        if (ms > stepMsMax) stepMsMax = ms;
+        if (next < todo.Count) return;
+        // all checked: sorted and shown as the game's own rebuild does it
+        l.recipeInfos.Clear();
+        l.recipeInfos.AddRange(done);
+        l.recipeInfos.Sort(l.CompareRecipeInfos);
+        l.UpdateRecipes();
+        l.pageChanged = true;
+        l.IsDirty = true;
+        Remember(l);
+        double passMs = (Stopwatch.GetTimestamp() - passStart) * TickMs;
+        if (passMs > passMsMax) passMsMax = passMs;
+        bool more = again;
+        Drop();
+        if (more) Start(l);
+    }
+
+    static void Drop()
+    {
+        owner = null;
+        again = false;
+        next = 0;
+        todo.Clear();
+        chunk.Clear();
+        items.Clear();
+        pass.Clear();
+        done.Clear();
+    }
+
+    public static string MinuteText()
+    {
+        if (passes == 0) return "";
+        string s = "recipe list checked in slices " + passes + "x (" + frames + " frames, up to " + stepMsMax.ToString("0.0")
+            + " ms a frame, " + Math.Round(passMsMax) + " ms until shown; whole rebuild " + Math.Round(builtMs) + " ms)";
+        passes = frames = 0;
+        passMsMax = stepMsMax = 0;
+        return s;
     }
 }
 
@@ -5877,11 +6668,14 @@ public static class UnloadScheduler
     const float Threshold = 1200f;   // the game's own interval (20 min)
     const float Hold = 1190f;
     const float Force = 3601f;       // past 60 min the game frees them at once, window or not
-    const float CalmAfter = 60f;     // a minute of waiting for the menu/map, then a calm moment will do too
+    // 1.5.5: 10 minutes (was 1) of waiting for the menu, the map or the game in the background before a calm moment will
+    // do: in the log of 09.12 both cleanups (1.9 and 2.1 s) froze the player standing in the world, 21 min apart
+    const float CalmAfter = 600f;
     const float CalmSeconds = 3f;    // standing still (or in a window) this long with nothing hostile near
     const float EnemyRange = 30f;
     const float MaxHold = 1800f;     // after 30 more minutes the game's own way again (next window that opens)
-    static float heldSince = -1f, lastCheck, calmFor, fireAt = -1f;
+    const float BackgroundSeconds = 1f;   // 1.5.5: the game window out of focus (alt-tab) this long: nobody sees the freeze
+    static float heldSince = -1f, lastCheck, calmFor, fireAt = -1f, unfocusedSince = -1f;
     static Vector3 lastPos;
 
     public static void OnGameUpdate(ref ModEvents.SGameUpdateData _data)
@@ -5909,6 +6703,18 @@ public static class UnloadScheduler
                 return;
             }
             float now = Time.realtimeSinceStartup;
+            if (Application.isFocused) unfocusedSince = -1f;
+            else if (unfocusedSince < 0f) unfocusedSince = now;
+            if (unfocusedSince >= 0f && now - unfocusedSince >= BackgroundSeconds)
+            {
+                fireAt = -1f;
+                heldSince = -1f;
+                unfocusedSince = -1f;
+                gm.unloadAssetsDuration = Force;
+                gm.isUnloadAssetsReady = true;
+                Log.Out(PerfFixesMod.Tag + "freeing unused assets now (game window in the background)");
+                return;
+            }
             if (heldSince < 0f) { heldSince = now; lastCheck = now; calmFor = 0f; lastPos = player.position; }
             if (fireAt > 0f && now >= fireAt)
             {
@@ -5931,7 +6737,7 @@ public static class UnloadScheduler
             lastPos = pos;
             bool calm = still && !gm.World.isEventBloodMoon && !EnemyNear(gm.World, player, pos);
             calmFor = calm ? calmFor + step : 0f;
-            if (now - heldSince >= CalmAfter && calmFor >= CalmSeconds)
+            if (Measure.CalmCleanupOn && now - heldSince >= CalmAfter && calmFor >= CalmSeconds)
             {
                 fireAt = now + 0.3f;
                 ModProfiler.Tip(PerfFixesMod.Say("PerfFixes: cleaning up memory, the game will freeze for 1-2 seconds.",
@@ -6780,7 +7586,7 @@ public static class PerfMonitor
         long unityMb = UnityEngine.Profiling.Profiler.GetTotalAllocatedMemoryLong() / (1024 * 1024);
 
         var sb = new StringBuilder(PerfFixesMod.Tag);
-        sb.Append("min: FPS ").Append(Mathf.RoundToInt(fps)).Append(" (1% low ").Append(Mathf.RoundToInt(low1)).Append(")");
+        sb.Append(Measure.FixesOn ? "min: FPS " : "min (NO FIXES): FPS ").Append(Mathf.RoundToInt(fps)).Append(" (1% low ").Append(Mathf.RoundToInt(low1)).Append(")");
         sb.Append(" | frame ms p50 ").Append(p50.ToString("0.0")).Append(" p99 ").Append(p99.ToString("0.0"))
           .Append(" max ").Append(Mathf.RoundToInt(max));
         sb.Append(" | >50ms ").Append(over50).Append(" >150ms ").Append(over150);
@@ -6944,7 +7750,7 @@ public static class ModProfiler
             StepCensus();
             // Ctrl+Shift+P starts a run, or stops one that is going. A console command typed on a client goes to the
             // host first and fails there unless the host has this version too, so the hotkey is the main way in.
-            if (Input.GetKeyDown(KeyCode.P)
+            if (Measure.HotkeysOn && Input.GetKeyDown(KeyCode.P)
                 && (Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl))
                 && (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)))
             {
@@ -7540,7 +8346,7 @@ public class ConsoleCmdPerfFixes : ConsoleCmdAbstract
 
     public override string getHelp()
     {
-        return "Usage (on a client this works only if the host has PerfFixes 1.4.1+ too; Ctrl+Shift+P always works):\n  perffix prof [seconds]  - time mod code on the main thread (default 30 s), result in the log\n  perffix census          - cameras, animators, skinned meshes, particles, lights, sounds right now\n  perffix deadrefs        - which static fields of the game and mods keep removed zombies in memory (result in the log)\n  perffix tdbg            - what the game's transform check (TransformDebug) costs, then take it out (stops the game a few seconds)\n  perffix measure on|off  - the mod's own measuring on or off until the game is closed (Ctrl+Shift+O; settings.ini sets it at start)";
+        return "Usage (on a client this works only if the host has PerfFixes 1.4.1+ too; Ctrl+Shift+P always works):\n  perffix prof [seconds]  - time mod code on the main thread (default 30 s), result in the log\n  perffix census          - cameras, animators, skinned meshes, particles, lights, sounds right now\n  perffix deadrefs        - which static fields of the game and mods keep removed zombies in memory (result in the log)\n  perffix tdbg            - what the game's transform check (TransformDebug) costs, then take it out (stops the game a few seconds)\n  perffix waits           - which network packages wait for an entity that is still loading (also through mods' patches)\n  perffix measure on|off  - the mod's own measuring on or off until the game is closed (Ctrl+Shift+O; settings.ini sets it at start)";
     }
 
     public override bool IsExecuteOnClient { get { return true; } }
@@ -7564,6 +8370,7 @@ public class ConsoleCmdPerfFixes : ConsoleCmdAbstract
         else if (sub == "deadrefs" && _params.Count > 1 && _params[1].ToLowerInvariant() == "native") con.Output("PerfFixes dead entities " + DeadEntityCensus.NativeStart());
         else if (sub == "deadrefs") { con.Output("PerfFixes dead entities: " + DeadEntityCensus.Status()); DeadEntityCensus.Force(); }
         else if (sub == "tdbg") con.Output("PerfFixes: " + TransformCheckOff.Test());
+        else if (sub == "waits") con.Output("PerfFixes: " + EntityWait.ListAll());
         else if (sub == "measure")
         {
             string v = _params.Count > 1 ? _params[1].ToLowerInvariant() : "";

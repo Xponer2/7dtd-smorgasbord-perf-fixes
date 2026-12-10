@@ -20,17 +20,28 @@ Unofficial performance fixes for the **Smörgåsbord** modlist, found by reading
 | **Map / compass markers** (1.5.4): every frame the game asked every marker which icon applies (tracking perk, treasure radius, cvars, party, quests, through `EffectManager.GetValue` and the mods patched into it). Each marker is asked every 6th frame now; new markers at once. | That step made 24 – 43 MB of garbage a minute in a single-player test (more than all entity updates), 8.8 – 13 MB after. |
 | **Timid animals** (stags, rabbits, chickens, pigs; host and single player, where the AI runs): the game's own run-away check added every player, zombie and animal within ~30 m to one shared list and never emptied it, so the list grew all game, every check walked all of it, and it kept everyone who was ever near such an animal in memory. It is emptied before and after each check. | (bug fix in the game's code) |
 | **FNS Bait Bags and Baited Mines** (host): every zombie read ~14 000 blocks around it several times a second looking for bait. A zombie that found nothing is not asked again for 4 s unless it moved 4 m; placed bait still works at once. | 2 – 7.6 ms of every frame on the host in a town. |
-| **20-minute asset cleanup** ("Unloading N unused Assets", a 1 – 2 s freeze that fires when you open a window). Held until the ESC menu or the map is open, or a calm moment (still for 3 s, nothing hostile within 30 m, no blood moon, a tooltip first). | 1 – 2.2 s freeze moved out of fights and box opening. |
+| **20-minute asset cleanup** ("Unloading N unused Assets", a 1 – 2 s freeze that fires when you open a window). Held until the ESC menu or the map is open or the game window is in the background (alt-tab), or after 10 minutes a calm moment (still for 3 s, nothing hostile within 30 m, no blood moon, a tooltip first). | 1 – 2.2 s freeze moved out of fights and box opening; 1.5.5: in the log of 09.12 the calm moment still froze the player twice in the world, so it waits 10 minutes now and alt-tab counts. |
 | **SCore craft from nearby containers** searched all containers again for every single item count. The container list is reused for 0.5 s (contents are still read live). | 782 of 825 container searches reused in one minute of crafting. |
 | **Dismember Randomizer bestiary** rewrote the whole kill journal on the main thread every 2 s; under MO2's virtual folder the file swap always failed, so it never saved and retried all game. Falls back to copying, saves at most every 30 s and on leaving; its `drbestiaryreceive` console lines are no longer printed. | 6 – 25 ms every 2 s; 700 console lines in 4 hours → 0. |
 | **Close Quarters** (melee): after a teleport or a player model change it threw an error every frame. Caught, arms bound anew. | Thousands of console lines. |
 | **CATUI** checked on every one of ~14 000 UI elements per frame whether it was the compass. The check now runs on the compass only. | ~0.3 ms/frame → CATUI as a whole 0.08 ms/frame. |
-| **Packwisely** looked up and recounted its "scrap marked" button every frame. 4×/s with no window open, 10×/s with one. | 0.5 ms/frame → Packwisely as a whole 0.2 ms/frame. |
+| **Packwisely** looked up and recounted its "scrap marked" button every frame. 4×/s with no window open, 10×/s with one. Its copy of all settings to the Gears menu (every 2 s, by reflection) runs every 30 s while the ESC menu is closed (1.5.5). | 0.5 ms/frame → Packwisely as a whole 0.2 ms/frame; the settings copy took up to 13 ms. |
 | **Torch** (lights) made new light and shadow lists for its compute shader every frame. The same lists are filled and sent every frame now. | 29 KB of garbage every frame, 57 – 69 MB a minute: the largest single source of the garbage behind the 110 – 230 ms GC pause about once a minute. |
 | **Crafting with the crafting window open**: every crafted item changed the backpack, the backpack set all its slots again and every slot was redrawn in full; the item info window and the crafting output grid were looked up by walking the whole UI on each change. Only slots whose item changed are redrawn now, and the two windows are remembered. | 78 frames of ~50 ms in a minute (up to 217 ms) while crafting; it stopped when the window was closed. |
-| **CATUI compass and HUD bars** worked out every one of their values (weather, storm, blood moon, stages, kills, ping, armor, speed) on every redraw. Kept for 0.25 s now; enemy alert, vehicle values, ammo, held item and health are still live. | 13 – 19 MB (compass) and 20 MB (HUD bars, 86 calls a frame) of garbage a minute. |
+| **Recipe list** (1.5.5; crafting window, workbench, Deconstructor and other workstations): on every change of the items the game checked every recipe at once (unlocked? craftable at any tier, with perks, books, pouches, fluids, nearby containers?). When only the items changed, the check now runs over several frames, 3 ms each, through the game's own method (other mods' patches still apply), and the list is shown sorted when done, a few tenths of a second later. Opening the window, a category or the search still rebuild it at once. | 115 – 145 ms freezes, 3 – 4 a minute while moving items in the workbench and the Deconstructor. |
+| **MapPlus** noted the POI the player stands in on every frame (a string key and a lookup); the same POI is noted again after 5 s (1.5.5). | Every frame → every 5 s. |
+| **Dismember Randomizer's hazmat tank** (1.5.5, client in multiplayer): for every particle effect from the server its patch looked up the zombie that caused it, and a zombie still loading in was then loaded on the spot, all at once. Such a package now waits until that zombie has loaded, like the game's own packages for a loading zombie (1.5.3). | 36 loads of ~100 ms each in the log of one evening (09.12). The log at start names it, and Dismember's `NetPackageDamageEntity` patch too; the wait itself needs a server and was not seen yet. |
+| **CATUI compass and HUD bars** worked out every one of their values (weather, storm, blood moon, stages, kills, ping, armor, speed) on every redraw. Kept for 0.25 s now; enemy alert, vehicle values, ammo, held item and health are still live. Until 1.5.5 a kept value was not worked out again while on screen (fixed). | 13 – 19 MB (compass) and 20 MB (HUD bars, 86 calls a frame) of garbage a minute. |
+| **Compass time** (1.5.5): whether to show the day and time was asked of the player's effects (all buffs, items, perks) 3 times a frame. Kept for 0.25 s now. | 14 – 23 MB of garbage a minute, most of the compass's. |
 | **DotCrosshair** made new objects every frame to check the weapon in hand. | ~6 KB of garbage a frame. |
 | **SCore craft from containers in a shared base**: with "land claim containers only" only the player's own claim counted. Allies' claims count too. | (bug fix) |
+
+## With and without the fixes
+
+Measured on the 1.5.5 build with `fixes = off` / `on` (single player, the same spot at noon, V-sync at 60 FPS). Five
+minutes standing: 1 % low 40 → 59 FPS, frame time p99 25.1 → 16.8 ms, garbage 339 → 160 MB a minute (half as many
+garbage collections, each a frame of ~80 ms). A minute of moving items in the backpack: 1 % low 32 → 51 FPS, p99 31.1 →
+19.5 ms. Details and caveats in CHANGELOG.md, 1.5.5. Multiplayer, zombie crowds and the blood moon are not in this test.
 
 ## Measuring tools
 
@@ -40,11 +51,20 @@ Unofficial performance fixes for the **Smörgåsbord** modlist, found by reading
   its slowest single calls. A second run in the same game starts with the methods the first one did not reach.
 - Slow calls: a minute into the world, the mods' per-frame scripts and the game's LateUpdate / FixedUpdate scripts are
   timed; a call of 20 ms or more is named in the freeze line.
+- **Settings in the game's Mods menu** (1.5.5, needs Gears): every setting below can be switched on the Perf Fixes page,
+  in English and Russian. The values stay in `settings.ini`: a change on the page is written into the file, and a change
+  of the file shows on the page. The page is a second, small DLL (`SmorgasbordPerfFixes.Gears.dll`); without Gears it is
+  not loaded and `settings.ini` works as before. Also in the file / on the page: `hotkeys` (Ctrl+Shift+O / P), `cleanup_calm`,
+  `recipe_slices`.
 - All of this measuring can be turned off, to see whether it costs frame time: `Ctrl+Shift+O` in game, console
   `perffix measure on|off`, or `settings.ini` next to the DLL (read at start and again whenever it is saved; parts can
   be turned off one by one). Turned off, the timing patches are taken out of the game, not just silenced. The FPS line
   once a minute stays and says when measuring was off. `torch_fix = off` in the same file turns the Torch fix off, to
   compare; `game_transform_check = on` keeps the game's own transform check (console `perffix tdbg` measures it).
+  `fixes = off` (1.5.5, read at start) puts in no fix at all, only the measuring: the game with and without the fixes, on
+  the same build. The minute line then begins `min (NO FIXES):`.
+- The compass's garbage, once a minute (1.5.5): its markers, map objects, values and parts, and the values making most of
+  it. Console `perffix waits`: which network packages wait for an entity that is still loading, also through mods' patches.
 - Removed zombies still in memory: once a minute the log says how many are really held (still there after a full
   garbage collection) and how many only wait for the collector's next full pass; console `perffix deadrefs` names the
   static fields that lead to the held ones. `perffix deadrefs native` is a
@@ -68,7 +88,8 @@ Needs the .NET SDK (for its C# compiler) and 7 Days to Die V3.4 installed.
 build.cmd "D:\SteamLibrary\steamapps\common\7 Days To Die"
 ```
 
-The DLL lands in `build\`. The build is deterministic: with the same compiler (Roslyn 4.11 from .NET SDK 8.0.4xx)
+The DLLs land in `build\`. With Gears installed in the game's `Mods` folder (or its `GearsAPI.dll` given as a second path)
+it also builds `SmorgasbordPerfFixes.Gears.dll`, the page in the Mods menu. The build is deterministic: with the same compiler (Roslyn 4.11 from .NET SDK 8.0.4xx)
 against the V3.4 game files it comes out byte for byte the same as the release; the SHA-256 is in each release's notes.
 
 ## License

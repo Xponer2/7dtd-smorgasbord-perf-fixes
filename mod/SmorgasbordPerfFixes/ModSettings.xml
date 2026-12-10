@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Smorgasbord Perf Fixes: its page in the in-game Mods menu (Gears). The values are kept in settings.ini next to this
+     file: the page shows them and writes a change there. Without Gears, settings.ini works as before. -->
+<ModSettings version="2">
+	<Global>
+		<Tab name="General" displayKey="perffixTabGeneral">
+			<Category name="Fixes" displayKey="perffixCatFixes">
+				<Description key="perffixCatFixesTooltip" />
+				<Switch name="cleanup_calm" displayKey="perffixCleanupCalm" type="bool" defaultValue="true">
+					<Description key="perffixCleanupCalmTooltip" />
+					<LocalizationPrefix prefix="perffixOnOff" />
+				</Switch>
+				<Switch name="recipe_slices" displayKey="perffixRecipeSlices" type="bool" defaultValue="true">
+					<Description key="perffixRecipeSlicesTooltip" />
+					<LocalizationPrefix prefix="perffixOnOff" />
+				</Switch>
+				<Switch name="torch_fix" displayKey="perffixTorchFix" type="bool" defaultValue="true">
+					<Description key="perffixTorchFixTooltip" />
+					<LocalizationPrefix prefix="perffixOnOff" />
+				</Switch>
+				<Switch name="game_transform_check" displayKey="perffixTransformCheck" type="bool" defaultValue="false">
+					<Description key="perffixTransformCheckTooltip" />
+					<LocalizationPrefix prefix="perffixKeep" />
+					<RestartScope scope="Restart" />
+				</Switch>
+			</Category>
+			<Category name="Measuring" displayKey="perffixCatMeasuring">
+				<Description key="perffixCatMeasuringTooltip" />
+				<Switch name="measure" displayKey="perffixMeasure" type="bool" defaultValue="true">
+					<Description key="perffixMeasureTooltip" />
+					<LocalizationPrefix prefix="perffixOnOff" />
+				</Switch>
+				<Switch name="engine_timing" displayKey="perffixEngineTiming" type="bool" defaultValue="true">
+					<Description key="perffixEngineTimingTooltip" />
+					<LocalizationPrefix prefix="perffixOnOff" />
+				</Switch>
+				<Switch name="ui_timing" displayKey="perffixUiTiming" type="bool" defaultValue="true">
+					<Description key="perffixUiTimingTooltip" />
+					<LocalizationPrefix prefix="perffixOnOff" />
+				</Switch>
+				<Switch name="game_steps" displayKey="perffixGameSteps" type="bool" defaultValue="true">
+					<Description key="perffixGameStepsTooltip" />
+					<LocalizationPrefix prefix="perffixOnOff" />
+				</Switch>
+				<Switch name="slow_scripts" displayKey="perffixSlowScripts" type="bool" defaultValue="true">
+					<Description key="perffixSlowScriptsTooltip" />
+					<LocalizationPrefix prefix="perffixOnOff" />
+				</Switch>
+				<Switch name="census" displayKey="perffixCensus" type="bool" defaultValue="true">
+					<Description key="perffixCensusTooltip" />
+					<LocalizationPrefix prefix="perffixOnOff" />
+				</Switch>
+				<Switch name="hotkeys" displayKey="perffixHotkeys" type="bool" defaultValue="true">
+					<Description key="perffixHotkeysTooltip" />
+					<LocalizationPrefix prefix="perffixOnOff" />
+				</Switch>
+			</Category>
+		</Tab>
+	</Global>
+</ModSettings>

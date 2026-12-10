@@ -1,5 +1,95 @@
 # Changelog
 
+## 1.5.5
+- Settings page in the game's Mods menu (Gears): every setting of `settings.ini` can be switched there, in English and
+  Russian. The values stay in `settings.ini`: a change on the page is written into the file (its comments kept, a missing
+  key added at the end) and takes effect at once; a change of the file, `Ctrl+Shift+O` or `perffix measure` shows on the
+  page too. The page lives in a small second DLL, `SmorgasbordPerfFixes.Gears.dll`, built against GearsAPI: the game does
+  not load a DLL whose references are missing, so the main DLL does not refer to Gears, and without Gears the second DLL
+  is not loaded and `settings.ini` works as before. `game_transform_check` asks for a restart there.
+  Tested both ways in the main menu and in a world: a switch on the page wrote the file, an edit of the file showed on
+  the page.
+- New settings: `hotkeys` (Ctrl+Shift+O / Ctrl+Shift+P; off = console only), `cleanup_calm` (the asset cleanup's calm
+  moment, below; off = only the menu, the map or the game in the background) and `recipe_slices` (below).
+- Recipe list (crafting window, workbench, Deconstructor and the other workstations): every change of the items made the
+  game check every recipe of the list at once: unlocked? craftable at any crafting tier, with perks, books, Packwisely's
+  pouches, Stallionsden's fluids and SCore's nearby containers? In the log of 09.12 that was 115 – 145 ms each time in the
+  workbench and the Deconstructor (`RecipeListUpd`, 3 – 4 freezes a minute while moving items). When only the items
+  changed (the list holds the same recipes as at its last rebuild) the check now runs over several frames, 3 ms each,
+  through the game's own `BuildRecipeInfosList` in slices (so every mod's patch on it still applies; the item list is
+  copied fresh for each slice because SCore adds the containers' items to it), and the list is sorted and shown once all
+  recipes are checked, a few tenths of a second later. A change in between starts one more pass when this one is done.
+  Opening the window, a category, the search, a quest or a tracked recipe still rebuild it at once, as before, and so
+  does a list whose whole rebuild took under 8 ms. Once a minute: `recipe list checked in slices N x (...)`.
+  In the 1.5.5 test (a level 1 character, the crafting window and the Deconstructor): the whole rebuild took 41 – 77 ms
+  there; in slices it took 8 – 13 frames, the list was shown 0.14 – 0.25 s later, and `RecipeListUpd` stayed under
+  0.1 ms a frame on average. A frame's slices reached 3.9 – 4.6 ms, because the last one could start just before the 3 ms
+  were up; a slice that would end past them now waits for the next frame.
+- Asset cleanup (item 2 of the source): in the log of 09.12 both cleanups (1.9 s and 2.1 s) froze the player standing in
+  the world, 21 minutes apart, because after one minute of waiting a calm moment was taken. It now also runs as soon as
+  the game window is in the background for a second (alt-tab: nobody sees the freeze), and a calm moment is taken only
+  after 10 minutes without the ESC menu, the map or the background.
+- Packwisely's Gears bridge (`PackwiselyGearsBridge.OnGameUpdate`) copied all of Packwisely's settings and status to the
+  Gears menu every 2 s by reflection, up to 13 ms each time. It now runs every 30 s while the ESC menu is closed, and as
+  before while it is open.
+- MapPlus noted the POI the player stands in (`MapPlusVisits.RecordIfEntered`, a string key and a lookup) on every frame;
+  the same POI is now noted again only after 5 s.
+- Entity wait (item 21 of the source, 1.5.3) now also reads other mods' prefixes and postfixes on a package's
+  `ProcessPackage`, and the mods' own methods they hand the package to. Dismember Randomizer's hazmat tank prefix on
+  `NetPackageParticleEffect` looks up `entityThatCausedIt` for every particle effect a client gets from the server, and a
+  zombie still loading in was then loaded on the spot (`[EntityAsync] force spawning pending entity`, `WaitForComplete is
+  not supported ... loaded again sync`): 36 times in the log of 09.12, a frame of ~100 ms each. Such a package now waits
+  until that zombie has loaded, like the game's own packages for it. At the start the log says
+  `entity wait: NetPackageParticleEffect waits while entityThatCausedIt is loading (looked up in
+  HazmatTankClientParticlePackagePatch, a mod's patch on it)`. Only a multiplayer client is affected (the prefix does
+  nothing in single player or on the host). In the 1.5.5 test the log named two packages through Dismember's patches:
+  this one, and `NetPackageDamageEntity` (`entityId, attackerEntityId`, through `ElectroUtilityWorker_NetDamagePatch`).
+  The wait itself needs a server and was not seen in that test. New console command `perffix waits`: how many kinds of
+  network package wait for an entity, and which of them through a mod's patch.
+- Compass time: the compass's `showtime` / `showtimecompass` / `showtimenocompass` values asked the player's effects for
+  `NoTimeDisplay` (`EffectManager.GetValue` over all buffs, items, perks and challenges) on every frame, 3 times a frame
+  with CATUI's day and time boxes: 14 – 23 of the compass's 16 – 26 MB of garbage a minute in the 1.5.5 test. That
+  effect value is kept for 0.25 s now. The game's own method still runs (its call to `GetValue` is swapped), so every
+  mod's patch on the compass values still applies; the sandbox's day time option and the compass switch are read every
+  time, as before.
+- CATUI compass and HUD bar values (1.5.1): Harmony runs a postfix also when the prefix skipped the method, so every
+  value given from the store stamped its time again, and a value asked for more often than every 0.25 s was not worked out
+  again while on screen. The minute line said so: `CATUI compass values 185559 worked out, 185524 kept`, 35 real ones a
+  minute. The compass's weather, storm and blood moon values and the HUD bars' stages, kills, ping, armor and speed could
+  stay as they were when first shown, until a window hid them. Fixed: in the 1.5.5 test after the fix, 2758 worked out and
+  188015 kept a minute on the compass, 4981 and 13032 on the HUD bars (4 times a second, as described in 1.5.1).
+- Measuring: the compass's garbage is broken down once a minute (`compass inside, MB this minute (ms/frame): all ...;
+  markers ...; map objects ...; its values ...; its parts ... | values making most of it: ...`), part of the UI timing.
+  It found the compass time values above.
+- `fixes = off` in `settings.ini` (read at start, not on the Gears page): no fix is put in, only the measuring runs, the
+  same as with the fixes. The minute line then begins `min (NO FIXES):`. To compare the game with and without the fixes
+  on the same build.
+- With and without the fixes (1.5.5 build, `fixes = on` / `off`, same world, same spot, `settime 3 12 0`, V-sync at
+  60 FPS, single player). Five minutes standing, then a minute moving an item in the backpack about 20 times:
+
+  | Standing, 5 min | without | with |
+  |---|---|---|
+  | FPS / 1 % low | 58.8 / 40 | 60 / 59 |
+  | frame time p99 | 25.1 ms | 16.8 ms |
+  | frames over 50 ms / garbage collections | 9 / 4 | 3 / 2 |
+  | garbage (heap growth) | 339 MB a minute | 160 MB a minute |
+  | main thread busy (frame minus the wait for the screen) | 13.6 ms | 11.1 ms |
+  | UI | 2.7 ms a frame | 1.45 ms a frame |
+
+  | Moving items, 1 min | without | with |
+  |---|---|---|
+  | FPS / 1 % low | 55 / 32 | 60 / 51 |
+  | frame time p99 | 31.1 ms | 19.5 ms |
+  | frames over 50 ms | 5 | 2 |
+  | garbage | 268 MB | 75 MB |
+  | main thread busy / UI | 17.6 / 5.1 ms | 13.5 / 3.06 ms |
+
+  Without the fixes 3 – 5 zombies wandered in from the third minute (1 with them); in the second minute, with the same
+  single zombie, it was already 1 % low 46, p99 21.7 ms and 343 MB of garbage. The largest differences in the garbage:
+  map / compass markers (`NavObjects`, 48 → 8 MB a minute), rendering (`FinishFrameRendering`, 185 → 89 MB), the UI
+  (67 → 30 MB), the compass (16 → 3 MB). Loading the world took the same time (293 s without, 298 s with). The fixes for
+  multiplayer, zombie crowds and the blood moon are not in this test.
+
 ## 1.5.4
 - Weak table cleanup could stop working: it read each `ConditionalWeakTable` through its internal `Keys` list, and on the
   game's Mono that list throws `InvalidCastException` as soon as one entry has been removed (it casts the removed-entry
