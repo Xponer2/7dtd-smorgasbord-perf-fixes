@@ -1,5 +1,56 @@
 # Changelog
 
+## 1.5.6
+- Town shadows (new, on; `town_shadows` in `settings.ini` and on the Mods page). In a town the frame waits on the draw
+  calls, and most of them are shadows: at the trader in the log of 11.12, 4341 draw calls a frame, 2891 of them shadow
+  casters, 25 FPS, while the GPU waited 0.1 ms (the CPU is what sends it the draw calls). At the shadow distance Medium
+  (80 m, 4 cascades) every house within 80 m is drawn once more into the sun's shadow map. In a town (5 or more
+  buildings of 100 m² or more within 70 m) where the FPS stays under 50 for 3 s, the sun's shadows now end at 45 m. The
+  three near cascades keep their size in metres (4.8, 12 and 28 m at Medium), so the shadows around the player look the
+  same; only the far ones are gone. They come back on leaving the town (2 or fewer buildings), after about 30 s at
+  58 FPS or more there (a second with a hitch takes 5 s off, one under 50 FPS starts over; if the FPS then falls under
+  50 within 90 s, they stay off for the rest of that town, so they do not flip back and forth), when the game applies
+  its options, or with the setting off. Only for the shadow distance
+  Medium and higher. The log says each switch and, once a minute, how long the shadows were short.
+  In the test (Gravestowne at noon, 38 zombies, the same spot and view): 50 FPS, 1 % low 35 – 36, with it; 47 – 48 FPS,
+  1 % low 34 – 36, without; draw calls 1262 – 1285 against 1394 – 1404. Out to a forest the 80 m came back at once.
+  At a trader outside the town (5 buildings within 70 m) the short shadows stayed at 60 FPS; that is what the rule of
+  30 s at 58+ FPS is for. With it the far shadows came back there 31 s after the teleport (83 s while a second with a
+  hitch still started the 30 s over), stayed short in Gravestowne at ~50 FPS, and back in Gravestowne within 90 s, at
+  46 FPS, went short "until you leave it".
+- Recipe list (1.5.5) also on opening a crafting window again, a category, a search or a quest: the list is put on
+  screen at once from each recipe's last check, then checked in slices as on a change of the items. In the log of 11.12
+  the workbench took 131 – 390 ms at once there. The first opening of a window in a game, and a search that finds
+  recipes of other workstations, still build it at once. In the test (all 9 categories, a search, the window closed and
+  opened again): 4 lists shown at once from the last check, the checks after them 5 frames of up to 1.5 ms.
+- Profiler (`Ctrl+Shift+P`, console `perffix prof`) also times the game's own scripts that are in the scene and on (their
+  Update, LateUpdate, FixedUpdate, OnGUI, OnRenderObject and so on) and the `OnOpen` of every kind of window part, the
+  game's and the mods'. At the trader in the log of 11.12 the mods' code was 2.2 of 29 ms a frame and the rest was not
+  named. Its memory per call now says when it is heap growth (this runtime): that counts other threads too, so one short
+  call can show far more than it makes. DotCrosshair's prefix showed 0.2 to 64 KB a frame across runs of the same code;
+  the "179 MB a minute" for it was that, not DotCrosshair.
+- With and without the fixes on this build (`fixes = off` / `on`, single player on Navezgane, so the zombies' AI runs
+  here as on a host; Gravestowne, the same spot; V-sync at 60 FPS):
+
+  | | without | with |
+  |---|---|---|
+  | Noon, 38 – 40 zombies: FPS / 1 % low | 36 / 20 – 21 | 47 – 48 / 34 – 36 (town shadows off), 50 / 35 – 36 (on) |
+  | Noon: frame time p50 / p99 | 26.1 / 46.9 – 50.4 ms | 19.5 – 20.7 / 27.8 – 29.2 ms |
+  | Noon: the game's update | 8.9 ms a frame | 2.9 ms a frame |
+  | Noon: garbage | 382 – 391 MB a minute | 186 – 259 MB a minute |
+  | Night, 88 zombies around: FPS / 1 % low | 21 / 14 – 15 | 35 – 36 / 22 – 23 |
+  | Night: frame time p50 / p99 | 47.2 – 48.7 / 66.7 – 79.0 ms | 27.0 – 27.9 / 42.9 – 46.4 ms |
+  | Night: the zombies' update (20 game ticks a second) | 18 – 19 ms a tick | 9.7 – 10 ms a tick |
+  | Night: garbage | 363 – 451 MB a minute | 193 – 227 MB a minute |
+
+  The profiler without the fixes, in the crowd: FNS Bait Bags' bait check (`EAIEatBlock.CanExecute` prefix) took 11.2 ms
+  of every frame, Dismember Randomizer 2.6 ms, SCore 1.3 ms; and the log got 1102 warnings in 15 minutes from Playable
+  Guitar's NPC guitar check (`AccessTools.Field: Could not find field for type EntityAnimalStag and name
+  lootContainer`, the trader likewise), none with the fixes. The run without the fixes was a separate start of the same save; the noon minutes had 40
+  zombies without and 38 with. Multiplayer and the blood moon are not in this test.
+- Found in the test, not from this mod: in single player trader Jen's "show me your inventory" does nothing (the
+  dialog stays open, nothing in the log), with the fixes and without them.
+
 ## 1.5.5
 - Settings page in the game's Mods menu (Gears): every setting of `settings.ini` can be switched there, in English and
   Russian. The values stay in `settings.ini`: a change on the page is written into the file (its comments kept, a missing

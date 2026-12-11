@@ -153,6 +153,14 @@
 // 38. (1.5.5) The compass asked the player's effects whether to show the time 3 times a frame (23 MB of garbage a minute):
 //     kept for 0.25 s (CompassTimeValues). The CATUI compass and HUD bar values of 1.5.1 were never worked out again while
 //     on screen (the postfix stamped the kept value anew): fixed (OtherMods).
+// 39. (1.5.6) Item 35 also on opening a crafting window again, a category, a search: the list is put on screen at once
+//     from each recipe's last check, then checked in slices (the workbench took 131-390 ms at once in the log of 11.12).
+// 40. (1.5.6) The profiler (Ctrl+Shift+P) also times the game's own scripts that are in the scene and the OnOpen of every
+//     window part: at the trader in the log of 11.12 the mods' code was 2.2 of 29 ms a frame, the rest was not named. Its
+//     memory per call says when it is heap growth (this runtime): that counts other threads too, so one short call can show
+//     much more than it makes (DotCrosshair's prefix: 0.2 to 64 KB a frame across runs of the same code).
+// 41. (1.5.6) In a town under 50 FPS the sun's shadows end at 45 m, the near ones unchanged (TownShadows); back after
+//     30 s at 58+ FPS there too, unless the FPS then falls again.
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -169,7 +177,7 @@ using UnityEngine.LowLevel;
 public class PerfFixesMod : IModApi
 {
     public const string Tag = "[PerfFixes] ";
-    public const string Version = "1.5.5";
+    public const string Version = "1.5.6";
     public const string HarmonyId = "smorgasbord.perffixes";
     public static Harmony H;
 
@@ -232,6 +240,8 @@ public class PerfFixesMod : IModApi
             NavClassThrottle.Install(harmony);
             EffectTargets.Install(harmony);
             TransformCheckOff.Install(harmony);
+            TownShadows.Install(harmony);
+            ModEvents.GameUpdate.RegisterHandler(TownShadows.OnGameUpdate);
             ModEvents.GameUpdate.RegisterHandler(DeadEntityRefs.OnGameUpdate);
             ModEvents.GameUpdate.RegisterHandler(TransformCheckOff.OnGameUpdate);
             ModEvents.GameUpdate.RegisterHandler(EffectTargets.OnGameUpdate);
@@ -330,6 +340,9 @@ public static class Measure
     public static bool CalmCleanupOn { get { return calmCleanup; } }
     public static bool HotkeysOn { get { return hotkeys; } }
     public static bool RecipeSlicesOn { get { return recipeSlices; } }
+    // 1.5.6: the sun's shadows end at 45 m in a town while it costs frames (TownShadows)
+    static bool townShadows = true;
+    public static bool TownShadowsOn { get { return townShadows; } }
     // 1.5.5: fixes = off installs no fix at all, only the measuring, to compare the same measuring with and without them;
     // read at start only (the fixes are put in at start)
     static bool fixes = true, fixesAtStart = true;
@@ -369,7 +382,7 @@ public static class Measure
     // true when the file was read; the settings change only then
     static bool ReadFile()
     {
-        bool a = true, e = true, u = true, p = true, s = true, c = true, tf = true, gtc = false, cc = true, hk = true, rs = true, fx = true;
+        bool a = true, e = true, u = true, p = true, s = true, c = true, tf = true, gtc = false, cc = true, hk = true, rs = true, fx = true, ts = true;
         DateTime t;
         try
         {
@@ -400,6 +413,7 @@ public static class Measure
                     case "cleanup_calm": cc = on; break;
                     case "hotkeys": hk = on; break;
                     case "recipe_slices": rs = on; break;
+                    case "town_shadows": ts = on; break;
                     case "fixes": fx = on; break;
                     default: Log.Warning(Tag + "settings.ini: unknown setting '" + k + "'"); break;
                 }
@@ -408,14 +422,14 @@ public static class Measure
         catch (Exception ex) { Log.Warning(Tag + "settings.ini could not be read (" + ex.Message + ")"); return false; }
         fileTime = t;
         all = a; engine = e; ui = u; probes = p; scripts = s; census = c; torchFix = tf; gameTransformCheck = gtc;
-        calmCleanup = cc; hotkeys = hk; recipeSlices = rs; fixes = fx;
+        calmCleanup = cc; hotkeys = hk; recipeSlices = rs; fixes = fx; townShadows = ts;
         return true;
     }
 
     public static string Describe()
     {
         return DescribeMeasuring() + (torchFix ? "" : "; Torch light list fix off") + (gameTransformCheck ? "; the game's transform check kept" : "")
-            + (calmCleanup ? "" : "; asset cleanup only in the menu, on the map or in the background") + (hotkeys ? "" : "; hotkeys off") + (recipeSlices ? "" : "; recipe list rebuilt at once")
+            + (calmCleanup ? "" : "; asset cleanup only in the menu, on the map or in the background") + (hotkeys ? "" : "; hotkeys off") + (recipeSlices ? "" : "; recipe list rebuilt at once") + (townShadows ? "" : "; town shadows off")
             + (fixesAtStart ? (fixes ? "" : "; fixes = off takes effect at the next start") : "; NO FIXES (fixes = off): only the measuring runs, to compare" + (fixes ? "; on again at the next start" : ""));
     }
 
@@ -435,6 +449,7 @@ public static class Measure
             case "cleanup_calm": return calmCleanup;
             case "hotkeys": return hotkeys;
             case "recipe_slices": return recipeSlices;
+            case "town_shadows": return townShadows;
         }
         return false;
     }
@@ -454,6 +469,7 @@ public static class Measure
             case "cleanup_calm": calmCleanup = on; return true;
             case "hotkeys": hotkeys = on; return true;
             case "recipe_slices": recipeSlices = on; return true;
+            case "town_shadows": townShadows = on; return true;
         }
         return false;
     }
@@ -6159,8 +6175,11 @@ public static class InventoryFixes
 //     When only the items changed (the list has the same recipes as at its last rebuild) the check now runs over several
 //     frames, 3 ms each, through the game's own BuildRecipeInfosList (so every mod's patch on it still applies), and the
 //     list is sorted and shown once all are checked, a few tenths of a second later. Changes in between start one more pass
-//     when this one is done. Opening the window, a category, a search or a quest still rebuild it at once, and so does a
-//     list whose whole rebuild took under 8 ms.
+//     when this one is done. A list whose whole rebuild would take under 8 ms is still rebuilt at once.
+//     1.5.6 (log of 11.12: opening the workbench or clicking a category 131-390 ms at once): also opening the window again
+//     (its last list stays on screen), a category, a search or a quest: the new list is put on screen at once from what
+//     each recipe was at its last check in this list, then checked again in slices. Only a recipe never checked in this
+//     list (the first opening in a game, a search reaching other workstations' recipes) makes it rebuild at once.
 public static class RecipeListSlices
 {
     const string Tag = PerfFixesMod.Tag;
@@ -6175,13 +6194,17 @@ public static class RecipeListSlices
     static int next, per = 16;
     static bool again;
     static long passStart;
-    // the last whole rebuild of a list: its recipes in their order, and how long it took
-    static XUiC_RecipeList built;
-    static Recipe[] builtSet = new Recipe[0];
-    static int builtCount;
-    static double builtMs;
-    static XUiC_RecipeList openedNow;             // just opened: rebuilt at once, as before
-    static int passes, frames;
+    // per list (crafting, workbench, forge, ...): what each recipe was found to be at its last check, and what one recipe
+    // costs to check (from the last whole rebuild of 20 or more)
+    class Built
+    {
+        public readonly Dictionary<Recipe, XUiC_RecipeList.RecipeInfo> Infos = new Dictionary<Recipe, XUiC_RecipeList.RecipeInfo>();
+        public double MsPerRecipe;
+    }
+    static readonly Dictionary<XUiC_RecipeList, Built> builtBy = new Dictionary<XUiC_RecipeList, Built>();
+    static readonly List<XUiC_RecipeList.RecipeInfo> fromCache = new List<XUiC_RecipeList.RecipeInfo>();
+    static double builtMs;                        // the last whole rebuild of any list, for the minute line
+    static int passes, frames, shownAtOnce;
     static double passMsMax, stepMsMax;
 
     public static void Install(Harmony h)
@@ -6203,7 +6226,7 @@ public static class RecipeListSlices
             h.Patch(upd, pre, post);
             h.Patch(open, null, new HarmonyMethod(AccessTools.Method(typeof(RecipeListSlices), "Opened")));
             h.Patch(close, null, new HarmonyMethod(AccessTools.Method(typeof(RecipeListSlices), "Closed")));
-            Log.Out(Tag + "recipe list: when only the items changed it is checked over several frames (3 ms each), not at once");
+            Log.Out(Tag + "recipe list: checked over several frames (3 ms each), not at once; a new category or search shown at once from the last check");
         }
         catch (Exception e) { Log.Warning(Tag + "recipe list slices not installed: " + e.Message); }
     }
@@ -6211,13 +6234,15 @@ public static class RecipeListSlices
     public static void Opened(XUiC_RecipeList __instance)
     {
         if (ReferenceEquals(owner, __instance)) Drop();
-        openedNow = __instance;
+        // lists of an earlier UI (left the world, came back) are let go, so the old UI is not kept in memory
+        bool old = false;
+        foreach (XUiC_RecipeList k in builtBy.Keys) if (!ReferenceEquals(k.xui, __instance.xui)) { old = true; break; }
+        if (old) builtBy.Clear();
     }
 
     public static void Closed(XUiC_RecipeList __instance)
     {
         if (ReferenceEquals(owner, __instance)) Drop();
-        if (ReferenceEquals(openedNow, __instance)) openedNow = null;
     }
 
     public static void Prefix(XUiC_RecipeList __instance, out long __state)
@@ -6229,17 +6254,29 @@ public static class RecipeListSlices
         {
             if (__instance.IsDirty && __instance.resortRecipes && __instance.xui.PlayerInventory != null)
             {
-                bool slice = Measure.RecipeSlicesOn && !ReferenceEquals(openedNow, __instance) && builtMs >= SliceFromMs && SameAsBuilt(__instance)
-                    && (owner == null || ReferenceEquals(owner, __instance));
+                // 1.5.6: not only a change of the items: opening the window again, a category, a search, a quest. The list
+                // on screen stays (the same recipes), or is put together at once from what each recipe was at its last
+                // check (another category of the same workbench), and is then checked again in slices. In the log of 11.12
+                // opening the workbench or clicking a category took 131-390 ms at once.
+                Built b = null;
+                List<Recipe> want = __instance.recipes;
+                bool slice = Measure.RecipeSlicesOn && want != null && builtBy.TryGetValue(__instance, out b)
+                    && b.MsPerRecipe * want.Count >= SliceFromMs && (owner == null || ReferenceEquals(owner, __instance));
+                bool same = slice && ShowsList(__instance);
+                if (slice && !same)
+                {
+                    slice = ShowFromCache(__instance, b);
+                    if (slice) shownAtOnce++;
+                }
                 if (!slice)
                 {
-                    // the game's own rebuild, at once; timed, and its recipes kept for the next change
+                    // the game's own rebuild, at once; timed, and what it found kept for the next change
                     if (ReferenceEquals(owner, __instance)) Drop();
-                    openedNow = null;
                     __state = Stopwatch.GetTimestamp();
                     return;
                 }
                 __instance.resortRecipes = false;   // the game's update now only redraws the page, with the list as it is
+                if (owner != null && !same) Drop();   // other recipes than the pass going on: start over
                 if (owner == null) Start(__instance);
                 else again = true;
             }
@@ -6258,27 +6295,58 @@ public static class RecipeListSlices
     public static void Postfix(XUiC_RecipeList __instance, long __state)
     {
         if (__state == 0 || __instance.resortRecipes) return;
-        builtMs = (Stopwatch.GetTimestamp() - __state) * TickMs;
-        Remember(__instance);
+        double ms = (Stopwatch.GetTimestamp() - __state) * TickMs;
+        builtMs = ms;
+        Built b = Get(__instance);
+        int n = __instance.recipeInfos.Count;
+        if (n >= 20) b.MsPerRecipe = ms / n;
+        Keep(b, __instance.recipeInfos);
     }
 
-    static void Remember(XUiC_RecipeList l)
+    static Built Get(XUiC_RecipeList l)
     {
-        List<Recipe> r = l.recipes;
-        int n = r.Count;
-        if (builtSet.Length < n) builtSet = new Recipe[n + 64];
-        for (int i = 0; i < n; i++) builtSet[i] = r[i];
-        for (int i = n; i < builtCount; i++) builtSet[i] = null;
-        builtCount = n;
-        built = l;
+        Built b;
+        if (builtBy.TryGetValue(l, out b)) return b;
+        if (builtBy.Count >= 32) builtBy.Clear();   // the lists live as long as the UI; a new UI makes new ones
+        b = new Built();
+        builtBy[l] = b;
+        return b;
     }
 
-    static bool SameAsBuilt(XUiC_RecipeList l)
+    static void Keep(Built b, List<XUiC_RecipeList.RecipeInfo> infos)
     {
-        if (!ReferenceEquals(built, l)) return false;
+        for (int i = 0; i < infos.Count; i++)
+            if (infos[i].recipe != null) b.Infos[infos[i].recipe] = infos[i];
+    }
+
+    // the list on screen has the list's recipes in its order: after a rebuild or a pass, until the recipes change
+    static bool ShowsList(XUiC_RecipeList l)
+    {
         List<Recipe> r = l.recipes;
-        if (r == null || r.Count != builtCount) return false;
-        for (int i = 0; i < builtCount; i++) if (!ReferenceEquals(r[i], builtSet[i])) return false;
+        List<XUiC_RecipeList.RecipeInfo> on = l.recipeInfos;
+        if (r == null || on == null || on.Count != r.Count || r.Count == 0) return false;
+        for (int i = 0; i < r.Count; i++) if (!ReferenceEquals(on[i].recipe, r[i])) return false;
+        return true;
+    }
+
+    // the list's (new) recipes put on screen at once, each as it was at its last check, sorted as the game sorts them;
+    // false when one of them was never checked in this list (it is then rebuilt at once, as before)
+    static bool ShowFromCache(XUiC_RecipeList l, Built b)
+    {
+        fromCache.Clear();
+        List<Recipe> r = l.recipes;
+        for (int i = 0; i < r.Count; i++)
+        {
+            XUiC_RecipeList.RecipeInfo info;
+            if (r[i] == null || !b.Infos.TryGetValue(r[i], out info)) { fromCache.Clear(); return false; }
+            fromCache.Add(info);
+        }
+        l.recipeInfos.Clear();
+        l.recipeInfos.AddRange(fromCache);
+        fromCache.Clear();
+        l.recipeInfos.Sort(l.CompareRecipeInfos);
+        l.UpdateRecipes();
+        l.pageChanged = true;
         return true;
     }
 
@@ -6353,7 +6421,7 @@ public static class RecipeListSlices
         l.UpdateRecipes();
         l.pageChanged = true;
         l.IsDirty = true;
-        Remember(l);
+        Keep(Get(l), done);
         double passMs = (Stopwatch.GetTimestamp() - passStart) * TickMs;
         if (passMs > passMsMax) passMsMax = passMs;
         bool more = again;
@@ -6377,9 +6445,183 @@ public static class RecipeListSlices
     {
         if (passes == 0) return "";
         string s = "recipe list checked in slices " + passes + "x (" + frames + " frames, up to " + stepMsMax.ToString("0.0")
-            + " ms a frame, " + Math.Round(passMsMax) + " ms until shown; whole rebuild " + Math.Round(builtMs) + " ms)";
-        passes = frames = 0;
+            + " ms a frame, " + Math.Round(passMsMax) + " ms until shown; whole rebuild " + Math.Round(builtMs) + " ms)"
+            + (shownAtOnce > 0 ? ", " + shownAtOnce + "x a new category or search put on screen at once from the last check" : "");
+        passes = frames = shownAtOnce = 0;
         passMsMax = stepMsMax = 0;
+        return s;
+    }
+}
+
+// 41. (1.5.6) In a town the frame waits on drawing, and most of the draw calls are shadows: at the trader in the log of 11.12
+//     4341 draw calls a frame, 2891 of them shadow casters, 25 FPS, while the GPU waited 0.1 ms (the CPU is what sends it
+//     the draw calls). At the shadow distance Medium (80 m, 4 cascades) every house within 80 m is drawn once more into the
+//     sun's shadow map. In a town (5 or more buildings within 70 m; left at 2 or fewer) where the FPS is under 50, the sun's
+//     shadows now end at 45 m. The three near cascades keep their size in metres (4.8, 12 and 28 m at Medium), so the
+//     shadows around the player look the same; only the far ones are gone, and they come back on leaving the town or when
+//     the game applies its options. Only for Medium and higher; town_shadows = off keeps the game's distance everywhere.
+//     The in-game test of 11.12 (Gravestowne, the same spot and view): 50 FPS with the town shadows, 47-48 without them.
+//     It also showed the far shadows staying off at a trader with 60 FPS (a teleport from the town kept the 5 buildings
+//     there above the "left" mark): now 30 s at 58 FPS or more in a town brings them back too (a second with a hitch takes
+//     5 s off, one under 50 FPS starts over). If the FPS falls under 50 again within 90 s, they go for the rest of that
+//     town, so the shadows do not flip back and forth. Test: back after 83 s at a trader with 60 FPS while a hitch still
+//     started the 30 s over; then back in the town at 46 FPS they went short "until you leave it".
+public static class TownShadows
+{
+    const string Tag = PerfFixesMod.Tag;
+    const float TownDistance = 45f, Radius = 70f, MinFootprint = 100f, UnderFps = 50f, MinSecondsBetween = 10f;
+    const float HighFps = 58f, HighForSeconds = 30f, StickyWithin = 90f;
+    const int EnterAt = 5, LeaveAt = 2;
+    static MethodInfo apply;
+    static bool inTown, lowered, broken, sticky;
+    static float nextCheck, lastSwitch = -100f, gameDistance, fps1, fps2, fps3, highFor, fpsLeftAt = -1000f;
+    static int frames, lastCount, switches;
+    static float since;
+    static double secondsLowered;
+
+    public static void Install(Harmony h)
+    {
+        try
+        {
+            apply = AccessTools.Method(typeof(GameOptionsManager), "ApplyShadowQuality");
+            if (apply == null || apply.GetParameters().Length != 0) { apply = null; Log.Out(Tag + "the game's shadow options not found, town shadows off"); return; }
+            h.Patch(apply, postfix: new HarmonyMethod(AccessTools.Method(typeof(TownShadows), "Applied")));
+            Log.Out(Tag + "town shadows: in a town, while under 50 FPS, the sun's shadows end at 45 m (the near ones unchanged); back on leaving it or after ~30 s at 58+ FPS");
+        }
+        catch (Exception e) { apply = null; Log.Warning(Tag + "town shadows not installed: " + e.Message); }
+    }
+
+    // the game has just set its shadows (options changed, a world started): ours on top again while in a town
+    public static void Applied()
+    {
+        lowered = false;
+        if (inTown && !broken && Measure.TownShadowsOn) { try { Lower(); } catch (Exception) { } }
+    }
+
+    public static void OnGameUpdate(ref ModEvents.SGameUpdateData _data)
+    {
+        if (apply == null || broken) return;
+        float dt = Time.unscaledDeltaTime;
+        if (lowered) secondsLowered += dt;
+        frames++;
+        since += dt;
+        float now = Time.unscaledTime;
+        if (now < nextCheck) return;
+        nextCheck = now + 1f;
+        fps3 = fps2; fps2 = fps1; fps1 = since > 0f ? frames / since : 0f;
+        frames = 0; since = 0f;
+        try
+        {
+            GameManager gm = GameManager.Instance;
+            EntityPlayerLocal p = gm != null && gm.World != null ? gm.World.GetPrimaryPlayer() : null;
+            bool want = false, byFps = false;
+            if (p != null && Measure.TownShadowsOn && GamePrefs.GetInt(EnumGamePrefs.OptionsGfxShadowDistance) >= 1)
+            {
+                lastCount = Buildings(gm, p.position);
+                if (!inTown && lastCount <= LeaveAt) fpsLeftAt = -1000f;   // that town is behind: the next one starts clean
+                // into a town only while it costs frames (3 s under 50 FPS); out of it when the buildings are behind,
+                // or after 30 s at 58+ FPS (nothing to gain here) unless that was tried in this town already
+                // a second with a hitch (a GC pause, a chunk) takes 5 s off, one under 50 FPS starts it over: at V-sync 60
+                // a few such seconds a minute are normal, and in the test they kept the shadows short for 83 s
+                highFor = !inTown || fps1 < UnderFps ? 0f : fps1 >= HighFps ? highFor + 1f : Math.Max(0f, highFor - 5f);
+                byFps = inTown && !sticky && highFor >= HighForSeconds && lastCount > LeaveAt;
+                want = inTown ? lastCount > LeaveAt && !byFps
+                    : lastCount >= EnterAt && fps1 > 0f && fps2 > 0f && fps3 > 0f && (fps1 + fps2 + fps3) / 3f < UnderFps;
+            }
+            if (want != inTown && (p == null || !Measure.TownShadowsOn || now - lastSwitch >= MinSecondsBetween))
+            {
+                inTown = want;
+                lastSwitch = now;
+                switches++;
+                highFor = 0f;
+                if (want)
+                {
+                    // the FPS fell again soon after the far shadows came back: they stay off for the rest of this town
+                    sticky = now - fpsLeftAt < StickyWithin;
+                    Lower();
+                    Log.Out(Tag + "town shadows: in a town (" + lastCount + " buildings within 70 m, " + Math.Round((fps1 + fps2 + fps3) / 3f)
+                        + " FPS): the sun's shadows end at " + TownDistance + " m instead of " + Math.Round(gameDistance) + " m"
+                        + (sticky ? " until you leave it (the far shadows cost the FPS here)" : ""));
+                }
+                else
+                {
+                    bool was = lowered;
+                    if (byFps) fpsLeftAt = now; else sticky = false;
+                    Restore();
+                    if (was) Log.Out(Tag + "town shadows: " + (p == null ? "left the world" : !Measure.TownShadowsOn ? "turned off"
+                            : byFps ? HighForSeconds + " s at " + HighFps + "+ FPS in this town (" + lastCount + " buildings within 70 m)"
+                            : "out of the town (" + lastCount + " buildings within 70 m)")
+                        + ", the game's shadow distance " + Math.Round(QualitySettings.shadowDistance) + " m again");
+                }
+            }
+            else if (inTown && !lowered) Lower();
+            else if (!inTown && lowered) Restore();
+        }
+        catch (Exception e)
+        {
+            broken = true;
+            Log.Warning(Tag + "town shadows off: " + e.Message);
+            try { Restore(); } catch (Exception) { }
+        }
+    }
+
+    // buildings (a footprint of 100 m² or more) whose footprint is within 70 m of the player
+    static int Buildings(GameManager gm, Vector3 pos)
+    {
+        DynamicPrefabDecorator d = gm.GetDynamicPrefabDecorator();
+        List<PrefabInstance> all = d != null ? d.allPrefabs : null;
+        if (all == null) return 0;
+        int n = 0;
+        float r2 = Radius * Radius;
+        for (int i = 0; i < all.Count; i++)
+        {
+            PrefabInstance pi = all[i];
+            if (pi == null) continue;
+            Vector3i s = pi.boundingBoxSize;
+            if ((float)s.x * s.z < MinFootprint) continue;
+            Vector3i b = pi.boundingBoxPosition;
+            float dx = Math.Max(Math.Max(b.x - pos.x, 0f), pos.x - (b.x + s.x));
+            float dz = Math.Max(Math.Max(b.z - pos.z, 0f), pos.z - (b.z + s.z));
+            if (dx * dx + dz * dz <= r2) n++;
+        }
+        return n;
+    }
+
+    static void Lower()
+    {
+        float d = QualitySettings.shadowDistance;
+        gameDistance = d;
+        lowered = true;
+        if (d <= TownDistance + 1f) return;   // already short (Low): nothing to take away
+        float k = d / TownDistance;
+        if (QualitySettings.shadowCascades == 4)
+        {
+            Vector3 s = QualitySettings.shadowCascade4Split;
+            float a = Mathf.Min(s.x * k, 0.9f);
+            float b = Mathf.Max(Mathf.Min(s.y * k, 0.94f), a + 0.02f);
+            float c = Mathf.Max(Mathf.Min(s.z * k, 0.97f), b + 0.02f);
+            QualitySettings.shadowCascade4Split = new Vector3(a, b, c);
+        }
+        else if (QualitySettings.shadowCascades == 2)
+            QualitySettings.shadowCascade2Split = Mathf.Min(QualitySettings.shadowCascade2Split * k, 0.9f);
+        QualitySettings.shadowDistance = TownDistance;
+    }
+
+    // the game's own values back, as it sets them from its options
+    static void Restore()
+    {
+        if (!lowered) return;
+        lowered = false;
+        apply.Invoke(null, null);
+    }
+
+    public static string MinuteText()
+    {
+        if (secondsLowered <= 0 && switches == 0) return "";
+        string s = "town shadows: at 45 m for " + Math.Round(secondsLowered) + " s since the last minute line (" + lastCount + " buildings within 70 m now"
+            + (switches > 0 ? ", " + switches + "x in or out of a town" : "") + ")";
+        secondsLowered = 0;
+        switches = 0;
         return s;
     }
 }
@@ -7621,6 +7863,8 @@ public static class PerfMonitor
             if (opens.Length > 0) Log.Out(PerfFixesMod.Tag + "windows slow to open (over 50 ms): " + opens);
             string other = OtherMods.MinuteText();
             if (other.Length > 0) Log.Out(PerfFixesMod.Tag + "other mods: " + other);
+            string town = TownShadows.MinuteText();
+            if (town.Length > 0) Log.Out(PerfFixesMod.Tag + town);
             string slow = SlowScripts.MinuteText();
             if (slow.Length > 0) Log.Out(PerfFixesMod.Tag + "slow script calls (20 ms or more): " + slow);
         }
@@ -7830,7 +8074,7 @@ public static class ModProfiler
         slowestPatchMs = 0; slowestPatch = "";
         phase = Phase.Patching;
         phaseStart = Time.realtimeSinceStartup;
-        string msg = "profiler: wrapping up to " + targets.Count + " mod methods (at most " + Mathf.RoundToInt(PatchLimitSeconds)
+        string msg = "profiler: wrapping up to " + targets.Count + " methods of the mods and the game (at most " + Mathf.RoundToInt(PatchLimitSeconds)
             + " s, light stutter)" + (fresh > 0 ? ", first the " + fresh + " the last runs did not reach" : "")
             + ", then measuring " + Mathf.RoundToInt(measureSeconds) + " s. Ctrl+Shift+P again stops it.";
         Log.Out(PerfFixesMod.Tag + msg);
@@ -7860,7 +8104,7 @@ public static class ModProfiler
         if (!outOfTime && cursor < targets.Count) return;
         patchSeconds = Time.realtimeSinceStartup - phaseStart;
         foreach (Target t in targets) if (t.Patched) measuredBefore.Add(t.M);
-        Log.Out(PerfFixesMod.Tag + "profiler: wrapped " + patchedCount + " of " + targets.Count + " mod methods (" + failedCount
+        Log.Out(PerfFixesMod.Tag + "profiler: wrapped " + patchedCount + " of " + targets.Count + " methods (" + failedCount
             + " could not be) in " + patchSeconds.ToString("0.0") + " s, slowest " + Math.Round(slowestPatchMs) + " ms (" + slowestPatch + "), measuring now"
             + (cursor < targets.Count ? "; time limit hit, the rest is not measured (Ctrl+Shift+P again later measures them first)" : ""));
         Calibrate(pre, fin);
@@ -7896,6 +8140,8 @@ public static class ModProfiler
         var sb = new StringBuilder(PerfFixesMod.Tag);
         sb.Append("prof memory ").Append(Alloc.Kind).Append(" by mod code, MB/min: ").Append(Alloc.Mb(memMeasured * perMin)).Append(" in all");
         if (Alloc.Exact) sb.Append(" of ").Append(Alloc.Mb(Alloc.Since(memAtStart) * perMin)).Append(" on the main thread");
+        else sb.Append(" (heap growth while a call ran: other threads count too, so a short call can show more than it makes;"
+            + " compare runs before trusting one number)");
         var mods = new List<KeyValuePair<string, double>>(perMod);
         mods.Sort((a, b) => b.Value.CompareTo(a.Value));
         int shown = 0;
@@ -8097,6 +8343,56 @@ public static class ModProfiler
                     catch (Exception) { }
                 }
             }
+        // 1b. (1.5.6) the game's own scripts that are in the scene and on right now: their per-frame Unity messages, so a
+        //     run in a town shows what the game's ~8 ms of scripts there are (only the mods' were timed before). Finding
+        //     them stops the game once, for a few tenths of a second.
+        try
+        {
+            var types = new HashSet<Type>();
+            foreach (MonoBehaviour mb in UnityEngine.Object.FindObjectsByType<MonoBehaviour>(FindObjectsSortMode.None))
+                if (mb != null && mb.isActiveAndEnabled) types.Add(mb.GetType());
+            foreach (Type top in types)
+                for (Type t = top; t != null && t != typeof(MonoBehaviour); t = t.BaseType)
+                {
+                    if (!IsGameAssembly(t.Assembly)) continue;
+                    foreach (MethodInfo mi in t.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                    {
+                        if (Array.IndexOf(Messages, mi.Name) < 0 || !seen.Add(mi) || !Patchable(mi, self, true)) continue;
+                        list.Add(new Target { M = mi, Label = "script " + Name(mi), Mod = "game", Rank = 0 });
+                    }
+                }
+        }
+        catch (Exception e) { Log.Warning(PerfFixesMod.Tag + "profiler: game scripts not listed: " + e.Message); }
+        // 1c. (1.5.6) the OnOpen of every kind of window part, the game's and the mods', so the slowest single calls say what
+        //     makes opening the backpack, a workbench, the trader take 60-150 ms
+        try
+        {
+            LocalPlayerUI ui = LocalPlayerUI.GetUIForPrimaryPlayer();
+            XUi xui = ui == null ? null : ui.xui;
+            if (xui != null && xui.WindowGroups != null)
+            {
+                var ctrlTypes = new HashSet<Type>();
+                var stack = new Stack<XUiController>();
+                foreach (XUiWindowGroup g in xui.WindowGroups) if (g != null && g.Controller != null) stack.Push(g.Controller);
+                while (stack.Count > 0)
+                {
+                    XUiController c = stack.Pop();
+                    ctrlTypes.Add(c.GetType());
+                    List<XUiController> kids = c.Children;
+                    if (kids != null) for (int i = 0; i < kids.Count; i++) if (kids[i] != null) stack.Push(kids[i]);
+                }
+                foreach (Type top in ctrlTypes)
+                    for (Type t = top; t != null && t != typeof(object); t = t.BaseType)
+                    {
+                        MethodInfo mi = t.GetMethod("OnOpen", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, Type.EmptyTypes, null);
+                        if (mi == null || !seen.Add(mi)) continue;
+                        bool game = IsGameAssembly(t.Assembly);
+                        if (!Patchable(mi, self, game)) continue;
+                        list.Add(new Target { M = mi, Label = "window open " + Name(mi), Mod = game ? "game" : ModOf(mi, t.Assembly.GetName().Name), Rank = 1 });
+                    }
+            }
+        }
+        catch (Exception e) { Log.Warning(PerfFixesMod.Tag + "profiler: window parts not listed: " + e.Message); }
         // 2. per-frame ModEvents handlers of other mods
         try
         {
@@ -8154,7 +8450,17 @@ public static class ModProfiler
         }
     }
 
-    internal static bool Patchable(MethodBase m, Assembly self)
+    // the game's own code (not Unity's, not a mod's)
+    static bool IsGameAssembly(Assembly a)
+    {
+        string n = a.GetName().Name;
+        return n == "Assembly-CSharp" || n == "Assembly-CSharp-firstpass";
+    }
+
+    internal static bool Patchable(MethodBase m, Assembly self) { return Patchable(m, self, false); }
+
+    // game: the game's own methods may be wrapped too (its live scripts and window parts, 1.5.6)
+    internal static bool Patchable(MethodBase m, Assembly self, bool game)
     {
         if (m is ConstructorInfo || m.IsAbstract || m.ContainsGenericParameters) return false;
         Type dt = m.DeclaringType;
@@ -8162,7 +8468,7 @@ public static class ModProfiler
         if ((m.GetMethodImplementationFlags() & (MethodImplAttributes.InternalCall | MethodImplAttributes.Native)) != 0) return false;
         if ((m.Attributes & MethodAttributes.PinvokeImpl) != 0) return false;
         string asm = dt.Assembly.GetName().Name;
-        if (asm == "0Harmony" || asm == "mscorlib" || asm == "Assembly-CSharp" || asm.StartsWith("UnityEngine", StringComparison.Ordinal)
+        if (asm == "0Harmony" || asm == "mscorlib" || (!game && IsGameAssembly(dt.Assembly)) || asm.StartsWith("UnityEngine", StringComparison.Ordinal)
             || asm.StartsWith("System", StringComparison.Ordinal)) return false;
         // already patched by someone else: rebuilding it is what made 1.4.0 slow
         // (our own small patches, such as the Packwisely throttle, are fine: one prefix is quick to rebuild)
@@ -8192,10 +8498,20 @@ public static class ModProfiler
         long totalCalls = 0;
         foreach (Target t in targets) totalCalls += t.Calls;
         double measured = Math.Max(0.0, child[0] - totalCalls * overheadTicks) * Probes.TickMs / n;
+        // 1.5.6: the game's own live scripts and window parts are measured too; their own time is told apart
+        double gameMs = 0;
+        int gameCount = 0;
+        foreach (Target t in targets)
+        {
+            if (t.Mod != "game") continue;
+            gameCount++;
+            if (t.Patched || t.Frames > 0) gameMs += PerFrame(t, OwnTicks(t), n);
+        }
         Log.Out(PerfFixesMod.Tag + "prof: " + Mathf.RoundToInt(measureSeconds) + " s, " + frames + " frames, frame "
-            + frameMs.ToString("0.0") + " ms (" + (frameMs > 0 ? Math.Round(1000.0 / frameMs) : 0) + " FPS), mod code on the main thread "
-            + measured.ToString("0.0") + " ms/frame (" + patchedCount + " of " + targets.Count
-            + " mod methods measured); the rest is the game itself, rendering and waiting for the GPU. Timing overhead "
+            + frameMs.ToString("0.0") + " ms (" + (frameMs > 0 ? Math.Round(1000.0 / frameMs) : 0) + " FPS), measured code on the main thread "
+            + measured.ToString("0.0") + " ms/frame: mods " + Math.Max(0.0, measured - gameMs).ToString("0.0") + ", the game's own scripts "
+            + gameMs.ToString("0.0") + " (" + patchedCount + " of " + targets.Count + " methods measured, " + gameCount
+            + " of them the game's); the rest is the game's other code, rendering and waiting for the GPU. Timing overhead "
             + Math.Round(overheadTicks * Probes.TickMs * 1e6) + " ns per call, taken off all figures");
         // per mod
         var perMod = new Dictionary<string, double>();
